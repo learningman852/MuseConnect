@@ -34,6 +34,7 @@ from pydantic import BaseModel, Field, ValidationError
 from starlette.datastructures import UploadFile
 
 from muse_connect import __version__
+from muse_connect.account_proxy import AccountProxyManager
 from muse_connect.acp.context import THREAD_IDLE_AGE, AcpThreadRegistry, SessionMode
 from muse_connect.acp.transport import create_muse_thread, delete_muse_thread, send_muse_prompt
 from muse_connect.channels.base import ChannelRegistry
@@ -100,6 +101,7 @@ class AppContext:
     tts: TTSClient | None = None
     onebot_adapter: OneBotV11Adapter | None = None
     proxy_manager: ProxyManager | None = None
+    account_proxy: AccountProxyManager | None = None
     started_at: datetime = field(default_factory=utc_now)
     acp_threads: dict[str, AcpRemoteThread] = field(default_factory=dict)
     push_manager: PushConfigManager | None = None
@@ -632,6 +634,89 @@ def create_app(
         else:
             raise HTTPException(404, "账号操作不存在。")
         return {"id": key, "accounts": await accounts.list()}
+
+    def _telegram_bot_view(key: str) -> dict[str, Any]:
+        try:
+            bots = settings.telegram_bots()
+        except ValueError:
+            bots = {}
+        view: dict[str, Any] = {
+            "account_id": key,
+            "configured": key in bots,
+            "bot_username": None,
+            "connected": False,
+        }
+        for status in context.channels.statuses():
+            if status.channel != ChannelType.TELEGRAM:
+                continue
+            extra_bots = (status.extra or {}).get("bots")
+            if isinstance(extra_bots, dict) and isinstance(extra_bots.get(key), dict):
+                view["bot_username"] = extra_bots[key].get("bot_username")
+                view["connected"] = bool(extra_bots[key].get("connected"))
+            elif key == PRIMARY and status.connected:
+                view["bot_username"] = (status.extra or {}).get("bot_username")
+                view["connected"] = True
+        return view
+
+    @api.get("/accounts/{key}/telegram-bot")
+    async def get_account_telegram_bot(key: str) -> dict[str, Any]:
+        if key not in await accounts._records():
+            raise HTTPException(404, "账号不存在。")
+        return _telegram_bot_view(key)
+
+    @api.put("/accounts/{key}/telegram-bot")
+    async def set_account_telegram_bot(key: str, request: Request) -> dict[str, Any]:
+        """Add/replace one account's Telegram bot token from the console.
+
+        Validates format and calls Telegram getMe before saving; on any
+        failure nothing is persisted and existing bots keep running.
+        The token is never echoed back or logged.
+        """
+        import re as _re
+
+        if key not in await accounts._records():
+            raise HTTPException(404, "账号不存在。")
+        body = await _read_settings_payload(request)
+        token = body.get("bot_token")
+        if body.keys() - {"bot_token"} or not isinstance(token, str):
+            raise HTTPException(400, "请填写 bot_token。")
+        token = token.strip()
+        if not _re.fullmatch(r"\d{5,}:[A-Za-z0-9_-]{30,}", token):
+            raise HTTPException(400, "bot token 格式不对，应为 BotFather 给的「数字:字母」格式。")
+        try:
+            bots = settings.telegram_bots()
+        except ValueError:
+            raise HTTPException(400, "现有 bot 配置有误，请先检查 TELEGRAM_ACCOUNT_BOTS。") from None
+        if any(existing == token for aid, existing in bots.items() if aid != key):
+            raise HTTPException(400, "这个 bot token 已绑在其他账号上，不能重复绑定。")
+        from muse_connect.channels.telegram import TelegramAdapter
+
+        probe = TelegramAdapter(settings, proxy_manager=proxy_manager, bot_token=token)
+        try:
+            me = await probe._api("getMe")
+        except Exception:
+            raise HTTPException(400, "Telegram 验证失败（getMe 未通过），未保存。请确认 token 有效且未作废。") from None
+        if not isinstance(me, dict) or not me.get("username"):
+            raise HTTPException(400, "Telegram 验证失败（getMe 无 bot 信息），未保存。")
+        bots[key] = token
+        serialized = ";".join(f"{aid}={tok}" for aid, tok in bots.items())
+        try:
+            await settings_manager.update(
+                context.store,
+                {"channels": {"telegram": {"account_bots": serialized}}},
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        await context.store.record_activity(
+            kind="system",
+            title="已更新账号 Telegram bot",
+            channel="web",
+            metadata={"account_id": key, "bot_username": me.get("username")},
+        )
+        view = _telegram_bot_view(key)
+        view["bot_username"] = view["bot_username"] or me.get("username")
+        view["ok"] = True
+        return view
 
     # The mock gateway starts with fresh chats each run. Keep its ownership
     # ledger in memory; real bridge IDs must survive a container restart.
@@ -1354,6 +1439,63 @@ def create_app(
     async def get_proxy() -> dict[str, Any]:
         return proxy_manager.to_view().model_dump(mode="json")
 
+    @api.get("/proxy/accounts")
+    async def get_account_proxy() -> dict[str, Any]:
+        """Per-account airport node status (names/regions only, no credentials)."""
+        return accounts.account_proxy.status_view()
+
+    @api.post("/proxy/accounts/refresh")
+    async def refresh_account_proxy() -> dict[str, Any]:
+        await accounts.account_proxy.refresh_subscription()
+        accounts.account_proxy.start()
+        return accounts.account_proxy.status_view()
+
+    @api.get("/proxy/pool")
+    async def get_proxy_pool() -> dict[str, Any]:
+        """Per-account proxy pools: nodes, mode, current, quality scores."""
+        return accounts.account_proxy.pools_view()
+
+    @api.put("/proxy/pool/{account_id}")
+    async def put_proxy_pool(account_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        """Manual node bind / auto mode / pool edit for one Muse account.
+        Body: {mode?: auto|manual, node?: str, pool?: [str], sticky?: bool,
+        manual?: bool} — manual=true (console hand-pick) pins manual mode
+        and sets a watchdog-respected lock; node names only, no credentials
+        are accepted or returned."""
+        from muse_connect.account_proxy import AccountProxyError
+        if account_id not in await accounts._records():
+            raise HTTPException(404, "账号不存在。")
+        try:
+            view = accounts.account_proxy.set_pool(
+                account_id,
+                mode=body.get("mode"), pool=body.get("pool"),
+                node=body.get("node"), sticky=body.get("sticky"),
+                manual=bool(body.get("manual")))
+        except AccountProxyError as exc:
+            raise HTTPException(400, str(exc)) from None
+        await context.store.record_activity(
+            kind="system",
+            title="已更新账号代理节点",
+            channel="web",
+            metadata={"account_id": account_id, "node": view.get("current"),
+                      "mode": view.get("mode")},
+        )
+        return view
+
+    @api.post("/proxy/pool/test")
+    async def test_proxy_pool(body: dict[str, Any]) -> dict[str, Any]:
+        """Speed-test one node {node} or an account's whole pool {account_id}."""
+        if body.get("node"):
+            return await accounts.account_proxy.test_node(str(body["node"]))
+        if body.get("account_id"):
+            return await accounts.account_proxy.test_pool(str(body["account_id"]))
+        raise HTTPException(400, "须传 node 或 account_id。")
+
+    @api.post("/proxy/accounts/test")
+    async def test_account_proxy() -> dict[str, Any]:
+        results = await accounts.account_proxy.check_all_health()
+        return {"ok": all(r["health_ok"] for r in results), "accounts": results}
+
     @api.put("/proxy")
     async def update_proxy(request: Request) -> dict[str, Any]:
         payload = await _read_proxy_update(request)
@@ -1400,8 +1542,20 @@ def create_app(
         if wake := getattr(context.watcher, "wake", None):
             wake()
 
-    async def push_config_response() -> dict[str, Any]:
-        watchers = [ctx.watcher for ctx in accounts.im_contexts()]
+    def push_context(key: str) -> AppContext:
+        # Per-account push switch: resolve the account's own context so
+        # GET/PUT only ever touch that account's manager and store.
+        for ctx in accounts.open_contexts():
+            if ctx.router.account_id == key:
+                return ctx
+        if key == PRIMARY:
+            return context
+        raise HTTPException(404, "账号未打开或不存在，请先在控制台打开该账号。")
+
+    async def push_config_response(key: str = PRIMARY) -> dict[str, Any]:
+        ctx = push_context(key)
+        manager = ctx.router.push_manager
+        watchers = [c.watcher for c in accounts.im_contexts()]
         bindings = await accounts.im_bindings()
         last_poll_at = max(
             (ts for w in watchers if (ts := getattr(w, "last_poll_at", None))), default=None
@@ -1409,10 +1563,19 @@ def create_app(
         errors = [w.last_error for w in watchers if getattr(w, "last_error", None)]
         if len(watchers) < len(accounts.routing.current.im_accounts()):
             errors.append("部分渠道的 Muse 账号需要重新登录。")
-        targets = push_manager.resolve_targets(context.channels, known_bindings=bindings)
+        targets = manager.resolve_targets(context.channels, known_bindings=bindings)
         return {
-            "config": push_manager.config.model_dump(mode="json"),
-            "channels": push_manager.channel_diagnostics(context.channels, known_bindings=bindings),
+            "account_id": key,
+            "accounts": [
+                {
+                    "account_id": c.router.account_id,
+                    "enabled": c.router.push_manager.config.enabled,
+                    "persisted": c.router.push_manager.persisted,
+                }
+                for c in accounts.open_contexts()
+            ],
+            "config": manager.config.model_dump(mode="json"),
+            "channels": manager.channel_diagnostics(context.channels, known_bindings=bindings),
             "resolved_targets": targets,
             "watcher": {
                 "poll_interval_sec": getattr(
@@ -1427,32 +1590,72 @@ def create_app(
                 "watched_sessions": sum(getattr(w, "watched_sessions_count", 0) for w in watchers),
                 "forwarded_count": sum(getattr(w, "forwarded_count", 0) for w in watchers),
             },
-            "persisted": push_manager.persisted,
+            "persisted": manager.persisted,
+            "health": await accounts.push_health(),
         }
 
+    @api.get("/extras/health")
+    async def get_extras_health() -> dict[str, Any]:
+        # F: quota ranking + best + login health + proxy quality +
+        # push health for the console space UI.
+        return await accounts.extras_health()
+
+    @api.get("/push/health")
+    async def get_push_health() -> dict[str, Any]:
+        health = await accounts.push_health()
+        health["push_enabled"] = {
+            c.router.account_id: c.router.push_manager.config.enabled
+            for c in accounts.im_contexts()
+        }
+        return health
+
+    @api.post("/push/outbox/requeue")
+    async def requeue_push_outbox(request: Request, body: dict[str, Any]) -> dict[str, Any]:
+        key = account_id(request)
+        ctx = push_context(key)
+        row_id = body.get("row_id")
+        count = await ctx.store.outbox_requeue(
+            account_id=key,
+            row_id=int(row_id) if isinstance(row_id, int) else None)
+        ctx.router.wake_outbox_worker()
+        await ctx.store.record_activity(
+            kind="push", title="人工恢复阻塞推送",
+            detail=f"账号 {key} 重新排队 {count} 条", channel="web")
+        return {"ok": True, "requeued": count,
+                "health": await accounts.push_health()}
+
     @api.get("/push/config")
-    async def get_push_config() -> dict[str, Any]:
-        return await push_config_response()
+    async def get_push_config(request: Request) -> dict[str, Any]:
+        return await push_config_response(account_id(request))
 
     @api.put("/push/config")
-    async def update_push_config(patch: dict[str, Any]) -> dict[str, Any]:
+    async def update_push_config(request: Request, patch: dict[str, Any]) -> dict[str, Any]:
+        key = account_id(request)
+        ctx = push_context(key)
         try:
-            config = await push_manager.update(context.store, patch)
+            config = await ctx.router.push_manager.update(ctx.store, patch)
         except ValidationError as exc:
             field = ".".join(map(str, exc.errors(include_input=False)[0]["loc"]))
             raise HTTPException(400, f"请检查推送配置字段 {field}。") from None
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from None
+        if not config.enabled:
+            discarded = await ctx.store.outbox_discard_pending(account_id=key)
+            if discarded:
+                await ctx.store.record_activity(
+                    kind="push", title="推送关闭，队列已丢弃",
+                    detail=f"账号 {key} 丢弃 {discarded} 条未发送推送",
+                    channel="web")
         for active in accounts.im_contexts():
             if wake := getattr(active.watcher, "wake", None):
                 wake()
-        await context.store.record_activity(
+        await ctx.store.record_activity(
             kind="push",
             title="已更新主动推送配置",
-            detail=f"推送{'已开启' if config.enabled else '已关闭'}，共 {len(config.routes)} 条订阅",
+            detail=f"账号 {key} 推送{'已开启' if config.enabled else '已关闭'}，共 {len(config.routes)} 条订阅",
             channel="web",
         )
-        return await push_config_response()
+        return await push_config_response(key)
 
     @api.post("/push/send")
     async def send_push(body: _PushSendRequest) -> dict[str, Any]:

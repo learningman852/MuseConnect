@@ -57,6 +57,7 @@ _SECTION_FIELDS = {
         "telegram",
         "enabled",
         "bot_token",
+        "account_bots",
         *_ALLOWLIST_FIELDS,
         "sync_commands",
         "reactions_enabled",
@@ -211,6 +212,7 @@ _SECRET_FIELDS = {
     "onebot_access_token",
     "qq_bot_client_secret",
     "telegram_bot_token",
+    "telegram_account_bots",
     "feishu_app_secret",
     "feishu_verification_token",
     "feishu_encrypt_key",
@@ -316,6 +318,24 @@ def _validate_value(attr: str, value: Any) -> Any:
         raise ValueError(f"{label} 须为布尔值。")
     if expected is str and not isinstance(value, str):
         raise ValueError(f"{label} 须为字符串。")
+    if attr == "telegram_account_bots" and value:
+        # Format check only; never echo token values in errors.
+        seen_accounts: set[str] = set()
+        seen_tokens: set[str] = set()
+        for entry in value.split(";"):
+            entry = entry.strip()
+            if not entry:
+                continue
+            account, sep, token = entry.partition("=")
+            account, token = account.strip(), token.strip()
+            if not sep or not account or not token:
+                raise ValueError("telegram.account_bots 格式应为 account_id=token;...。")
+            if account in seen_accounts:
+                raise ValueError("telegram.account_bots 中账号重复配置。")
+            if token in seen_tokens:
+                raise ValueError("telegram.account_bots 中同一个 bot token 不能绑多个账号。")
+            seen_accounts.add(account)
+            seen_tokens.add(token)
     if attr == "update_check_repo" and not _REPO_PATTERN.fullmatch(value):
         raise ValueError("update.repo 须为 owner/repo 格式，仅使用字母、数字、点、下划线或连字符。")
     if attr == "update_webhook_url" and value:

@@ -88,6 +88,7 @@ class InboundMessage(BaseModel):
     reply_to_sender: str = ""
     attachments: list[Attachment] = Field(default_factory=list)
     mentioned_bot: bool = False
+    account_id: str | None = None  # Muse account this bot/channel instance is bound to
     is_voice_input: bool = False
     raw: dict[str, Any] = Field(default_factory=dict)
     received_at: datetime = Field(default_factory=utc_now)
@@ -100,6 +101,7 @@ class ReactionEvent(BaseModel):
     scope: ChatScope = ChatScope.PRIVATE
     thread_id: str | None = None
     message_id: str
+    account_id: str | None = None
     added_emojis: list[str] = Field(default_factory=list)
     removed_emojis: list[str] = Field(default_factory=list)
     raw: dict[str, Any] = Field(default_factory=dict)
@@ -114,6 +116,7 @@ class OutboundMessage(BaseModel):
     attachments: list[Attachment] = Field(default_factory=list)
     buttons: list[list[dict[str, str]]] = Field(default_factory=list)
     reply_to_message_id: str | None = None
+    account_id: str | None = None  # select per-account bot instance when set
     progress_message_id: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
 
@@ -424,6 +427,7 @@ class PushRoute(BaseModel):
     chat_id: str
     scope: ChatScope = ChatScope.PRIVATE
     thread_id: str | None = None
+    account_id: str | None = None  # only this Muse account pushes via this route
     label: str = ""
     enabled: bool = True
 
@@ -444,6 +448,7 @@ class PushDeliveryItem(BaseModel):
     scope: str
     chat_id: str
     thread_id: str | None = None
+    account_id: str | None = None
     label: str = ""
     source: str = "admin"
     ok: bool = True

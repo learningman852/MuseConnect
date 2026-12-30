@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import sqlite3
+from time import monotonic
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from datetime import datetime, timedelta
@@ -62,7 +63,8 @@ class MuseWatcher:
         poll_interval: float = 2.5,
         should_include_quoted: Callable[[], bool] | None = None,
         should_watch_bound_sessions: Callable[[], bool] | None = None,
-        on_bound_session_message: Callable[[SessionBinding, MuseMessage], Awaitable[None]] | None = None,
+        on_bound_session_message: Callable[[list[SessionBinding], MuseMessage], Awaitable[Any]] | None = None,
+        on_push_enqueued: Callable[[int], Awaitable[None]] | None = None,
         is_push_enabled: Callable[[], bool] | None = None,
         is_yolo_enabled: Callable[[], bool] | None = None,
         followup_cursors: Callable[[], dict[str | None, int]] | None = None,
@@ -83,6 +85,7 @@ class MuseWatcher:
         self._should_include_quoted = should_include_quoted
         self._should_watch_bound_sessions = should_watch_bound_sessions
         self._on_bound_session_message = on_bound_session_message
+        self._on_push_enqueued = on_push_enqueued
         self._is_push_enabled = is_push_enabled
         self.approvals = ApprovalMonitor(store, is_yolo_enabled or (lambda: False))
         self._followup_cursors = followup_cursors
@@ -98,6 +101,9 @@ class MuseWatcher:
         self._stopping = False
         self._bound_tick = 0
         self._session_active: dict[str, datetime] = {}
+        self._push_disabled_warned_at: float = 0.0
+        self._push_was_disabled: bool = False
+        self._last_approval_only_poll_at: float = 0.0
         self._in_flight_since: dict[str | None, datetime] = {}
 
     async def start(self) -> None:
@@ -106,17 +112,15 @@ class MuseWatcher:
                 return
             self._starting = True
             self._stopping = False
-        completed = False
-        try:
-            # Snapshot the cursor before returning so messages created after startup are new.
-            await self.poll_once()
-            completed = True
-        finally:
-            async with self._lifecycle_lock:
-                self._starting = False
-                stopping, self._stopping = self._stopping, False
-                if completed and not stopping and self._task is None:
-                    self._task = asyncio.create_task(self._run(), name="muse-watcher")
+        # Non-blocking start: first poll runs in the background task so one
+        # slow account cannot stall the others or the web console. The
+        # persisted cursor prevents replay; a fresh cursor snapshots latest.
+        async with self._lifecycle_lock:
+            self._starting = False
+            stopping, self._stopping = self._stopping, False
+            if not stopping and self._task is None:
+                self._task = asyncio.create_task(
+                    self._run(first_poll=True), name="muse-watcher")
 
     async def stop(self) -> None:
         async with self._lifecycle_lock:
@@ -133,7 +137,9 @@ class MuseWatcher:
         self.approvals.wake()
         self._wake_event.set()
 
-    async def _run(self) -> None:
+    async def _run(self, *, first_poll: bool = False) -> None:
+        if first_poll:
+            await self.poll_once()
         while True:
             ceiling = max(60.0, self.poll_interval)
             delay = min(ceiling, self.poll_interval * 2**self._failures)
@@ -195,6 +201,7 @@ class MuseWatcher:
         include_quoted: bool,
         push_enabled: bool,
         bindings: list[SessionBinding] | None = None,
+        cursor_key: str | None = None,
     ) -> int:
         result = await self.muse.poll_session_events(sid, cursor, include_quoted=include_quoted)
         prefix = "main" if sid is None else f"session:{sid}"
@@ -235,7 +242,6 @@ class MuseWatcher:
                     or not self._on_followup
                     or not await self._on_followup(msg)
                 ):
-                    # Keep this chat ordered without stalling other chats or approvals.
                     deferred.add(msg.origin)
                     safe = min(safe, msg.seq - 1)
                     continue
@@ -245,28 +251,50 @@ class MuseWatcher:
                 continue
             if await self.store.is_event_handled(key):
                 continue
+            rows: list[dict[str, Any]] = []
             if push_enabled:
-                accepted = True
-                if sid is None:
-                    accepted = self._delivery_accepted(await self.on_proactive_message(msg))
-                elif self._on_bound_session_message:
-                    for binding in bindings or []:
-                        accepted = self._delivery_accepted(
-                            await self._on_bound_session_message(binding, msg)
-                        ) and accepted
-                if not accepted:
+                try:
+                    if sid is None:
+                        prepared = await self.on_proactive_message(msg)
+                    elif self._on_bound_session_message and bindings:
+                        prepared = await self._on_bound_session_message(bindings, msg)
+                    else:
+                        prepared = []
+                except Exception:
+                    # Prepare (routing/attachment persistence) failed before
+                    # anything was consumed: hold the cursor and retry the
+                    # whole tail next poll, preserving order.
+                    _LOG.exception(
+                        "push.prepare_failed sid=%s seq=%s", sid, msg.seq)
                     safe = min(safe, msg.seq - 1)
-                    continue
-            marked = await self.store.mark_event_handled(key, origin_channel="watcher")
-            if marked and push_enabled:
+                    break
+                if prepared is False:
+                    safe = min(safe, msg.seq - 1)
+                    break
+                rows = list(prepared or [])
+            # Enqueue-first: outbox rows + handled mark + cursor advance in
+            # ONE transaction. Push disabled => rows empty => discard.
+            try:
+                newly, inserted = await self.store.consume_push_event(
+                    event_key=key, origin_channel="watcher",
+                    cursor_key=cursor_key, cursor_seq=msg.seq, rows=rows)
+            except Exception:
+                _LOG.exception(
+                    "push.consume_failed sid=%s seq=%s", sid, msg.seq)
+                safe = min(safe, msg.seq - 1)
+                break
+            if newly and push_enabled:
                 self.forwarded_count += 1
+                if inserted and self._on_push_enqueued:
+                    await self._on_push_enqueued(inserted)
         return safe
 
     async def _poll_main(self, *, include_quoted: bool, push_enabled: bool) -> None:
         if self.main_last_seq is None:
             self.main_last_seq = await self._load_cursor()
         cursor = await self._poll_session(
-            None, self.main_last_seq, include_quoted=include_quoted, push_enabled=push_enabled
+            None, self.main_last_seq, include_quoted=include_quoted,
+            push_enabled=push_enabled, cursor_key=_CURSOR_KEY
         )
         if cursor > self.main_last_seq:
             await self.store.set_kv(_CURSOR_KEY, str(cursor))
@@ -334,6 +362,7 @@ class MuseWatcher:
                         include_quoted=include_quoted,
                         push_enabled=push_enabled and bool(bindings),
                         bindings=bindings,
+                        cursor_key=key,
                     )
                     if stored is None or safe > cursor:
                         await self.store.set_kv(key, str(safe))
@@ -403,6 +432,30 @@ class MuseWatcher:
                 True if self._should_include_quoted is None else bool(self._should_include_quoted())
             )
             push_enabled = True if self._is_push_enabled is None else bool(self._is_push_enabled())
+            if not push_enabled:
+                # Push off => watcher off: skip polling entirely instead of
+                # consuming the event stream without forwarding (that burned
+                # ~19GB/day/account in long-poll traffic). Cursor is NOT
+                # advanced; on re-enable the main cursor is snapshotted to
+                # latest below so stale events are not replayed as a flood.
+                self._push_was_disabled = True
+                now = monotonic()
+                if now - self._push_disabled_warned_at >= 300:
+                    self._push_disabled_warned_at = now
+                    _LOG.warning(
+                        "push.disabled watcher approval-only polling "
+                        "(forwarded_count=%d)", self.forwarded_count,
+                    )
+                # Approvals are a separate lightweight list call, not the
+                # event stream: keep them clickable via MuseConnect at a
+                # low cadence without consuming proactive-message traffic.
+                if now - self._last_approval_only_poll_at >= 30:
+                    self._last_approval_only_poll_at = now
+                    await self._poll_approvals()
+                return
+            if getattr(self, "_push_was_disabled", False):
+                self._push_was_disabled = False
+                self.main_last_seq = await self._snapshot_cursor(None, _CURSOR_KEY)
             await self._poll_main(include_quoted=include_quoted, push_enabled=push_enabled)
             await self._poll_bound_sessions(include_quoted=include_quoted, push_enabled=push_enabled)
 

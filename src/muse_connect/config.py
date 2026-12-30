@@ -148,6 +148,38 @@ class Settings(BaseSettings):
     telegram_reactions_enabled: bool = Field(default=True, alias="TELEGRAM_REACTIONS_ENABLED")
     telegram_reaction_approvals: bool = Field(default=True, alias="TELEGRAM_REACTION_APPROVALS")
     telegram_parse_mode: str = Field(default="HTML", alias="TELEGRAM_PARSE_MODE")
+    # Per-account bots: "default=<token>;<account_id>=<token>" (semicolon separated).
+    telegram_account_bots: str = Field(
+        default="", alias="TELEGRAM_ACCOUNT_BOTS", repr=False
+    )
+    # Per-bot config isolation JSON: {account_id:{field:value}} allowlist/
+    # admin/groups/parse_mode/reactions/proxy_only/stt/tts overrides.
+    telegram_account_configs: str = Field(
+        default="", alias="TELEGRAM_ACCOUNT_CONFIGS", repr=False
+    )
+
+    # Per-account airport proxy nodes (Clash subscription + local sing-box).
+    # Subscription URL contains a token: treat as secret, never log/echo it.
+    airport_subscription_url: str = Field(
+        default="", alias="AIRPORT_SUBSCRIPTION_URL", repr=False
+    )
+    airport_subscription_file: str = Field(default="", alias="AIRPORT_SUBSCRIPTION_FILE")
+    # Optional Clash YAML with self-hosted nodes merged after subscription load.
+    account_proxy_extra_nodes_file: str = Field(
+        default="", alias="ACCOUNT_PROXY_EXTRA_NODES_FILE"
+    )
+    # "default=<node name>;<account_id>=<node name>" (semicolon separated).
+    account_proxy_nodes: str = Field(
+        default="", alias="ACCOUNT_PROXY_NODES", repr=False
+    )
+    account_proxy_port_base: int = Field(
+        default=17901, alias="ACCOUNT_PROXY_PORT_BASE", ge=1024, le=65000
+    )
+    # Existing egress that vless nodes chain through (detour). Empty = MUSE_PROXY/global.
+    account_proxy_detour: str = Field(
+        default="", alias="ACCOUNT_PROXY_DETOUR", repr=False
+    )
+    singbox_bin: str = Field(default="sing-box", alias="SINGBOX_BIN")
 
     # Official QQ Bot (OpenAPI v2: WebSocket + Webhook Ed25519)
     qq_bot_enabled: bool = Field(default=False, alias="QQ_BOT_ENABLED")
@@ -360,6 +392,53 @@ class Settings(BaseSettings):
     @property
     def telegram_groups(self) -> set[str]:
         return _parse_csv_set(self.telegram_allowed_groups)
+
+    def telegram_bots(self) -> dict[str, str]:
+        """Parse TELEGRAM_ACCOUNT_BOTS into {account_id: token}.
+
+        Falls back to the legacy single TELEGRAM_BOT_TOKEN bound to the
+        primary ("default") account. Never includes token values in errors.
+        """
+        bots: dict[str, str] = {}
+        seen_tokens: set[str] = set()
+        for entry in self.telegram_account_bots.split(";"):
+            entry = entry.strip()
+            if not entry:
+                continue
+            account_id, sep, token = entry.partition("=")
+            account_id, token = account_id.strip(), token.strip()
+            if not sep or not account_id or not token:
+                raise ValueError(
+                    "TELEGRAM_ACCOUNT_BOTS 格式应为 account_id=token;account_id2=token2。"
+                )
+            if account_id in bots:
+                raise ValueError(f"TELEGRAM_ACCOUNT_BOTS 中账号 {account_id} 重复配置。")
+            if token in seen_tokens:
+                raise ValueError("TELEGRAM_ACCOUNT_BOTS 中同一个 bot token 不能绑多个账号。")
+            bots[account_id] = token
+            seen_tokens.add(token)
+        legacy = self.telegram_bot_token.strip()
+        if legacy and "default" not in bots and legacy not in seen_tokens:
+            bots = {"default": legacy, **bots}
+        return bots
+
+    def account_proxy_bindings(self) -> dict[str, str]:
+        """Parse ACCOUNT_PROXY_NODES into {account_id: node_name}."""
+        nodes: dict[str, str] = {}
+        for entry in self.account_proxy_nodes.split(";"):
+            entry = entry.strip()
+            if not entry:
+                continue
+            account_id, sep, node_name = entry.partition("=")
+            account_id, node_name = account_id.strip(), node_name.strip()
+            if not sep or not account_id or not node_name:
+                raise ValueError(
+                    "ACCOUNT_PROXY_NODES 格式应为 account_id=节点名;account_id2=节点名2。"
+                )
+            if account_id in nodes:
+                raise ValueError(f"ACCOUNT_PROXY_NODES 中账号 {account_id} 重复配置。")
+            nodes[account_id] = node_name
+        return nodes
 
     @property
     def qq_bot_admins(self) -> set[str]:

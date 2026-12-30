@@ -527,12 +527,16 @@ class MuseGateway(MuseClient):
         proxy_manager: ProxyManager | None = None,
         profile_cookie: str | None = None,
         expected_vm: str = "",
+        account_proxy_resolver: Callable[[], str | None] | None = None,
     ) -> None:
         self.settings = settings
         self._profile_cookie = profile_cookie
         self.login_expired = False
         self._expected_vm = expected_vm
         self._proxy_manager = proxy_manager or ProxyManager(settings)
+        # Per-account airport node: returns local proxy URL, None = unbound
+        # (fall back to global MUSE_PROXY), raises = bound but broken.
+        self._account_proxy_resolver = account_proxy_resolver
         self._lock = asyncio.Lock()
         self._send_locks: WeakValueDictionary[str | None, asyncio.Lock] = WeakValueDictionary()
         self._turns: dict[str | None, _ActiveTurn] = {}
@@ -585,6 +589,13 @@ class MuseGateway(MuseClient):
         self._status = self._status.model_copy(update={"connected": False, "authenticated": False})
 
     def _resolve_proxy(self) -> str | None:
+        if self._account_proxy_resolver is not None:
+            try:
+                account_proxy = self._account_proxy_resolver()
+            except Exception as exc:  # fail-closed: bound node broken
+                raise MuseGatewayError(str(exc)) from exc
+            if account_proxy:
+                return account_proxy
         try:
             return self._proxy_manager.resolve("muse", target_url="https://muse.ai/")
         except (ProxyRequiredError, ProxyValidationError) as exc:

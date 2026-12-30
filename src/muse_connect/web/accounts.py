@@ -20,6 +20,15 @@ from fastapi import HTTPException, Request
 
 from muse_connect.compat.engine import CompatEngine
 from muse_connect.compat.schema import CompatError
+from muse_connect.core.push import PushConfigManager
+from muse_connect.core.extras import (
+    ProxyQuality, SearchIndex,
+    apply_bot_config, best_account, encrypted_backup,
+    login_health, quota_ranking,
+)
+from muse_connect.core.settings_manager import RuntimeSettingsManager
+from muse_connect.media.stt import STTClient
+from muse_connect.media.tts import TTSClient
 from muse_connect.core.router import MessageRouter
 from muse_connect.models import ActivityEvent, GatewayStatus, InboundMessage, ReactionEvent, utc_now
 from muse_connect.muse.base import MuseAuthError, MuseClient, MuseError
@@ -27,6 +36,7 @@ from muse_connect.muse.gateway import MuseGateway, _cookie_header, parse_cookie_
 from muse_connect.muse.mock import MockMuseGateway
 from muse_connect.muse.quota import QuotaAuthError, QuotaError, decode_quota, fetch_quota
 from muse_connect.muse.watcher import MuseWatcher, WatcherGateway
+from muse_connect.account_proxy import AccountProxyManager
 from muse_connect.proxy import ProxyManager
 from muse_connect.store import StateStore
 from muse_connect.web.routing import PRIMARY as PRIMARY
@@ -75,6 +85,9 @@ class AccountManager:
     def __init__(self, service: AppContext, proxy: ProxyManager, compat: CompatEngine):
         self.service = service
         self.proxy = proxy
+        self.account_proxy = getattr(service, "account_proxy", None) or AccountProxyManager(
+            service.settings
+        )
         self.mock = service.settings.muse_connect_mock
         self._lock = asyncio.Lock()
         self._open: dict[str, _Workspace] = {}
@@ -89,18 +102,23 @@ class AccountManager:
         self.group_account_in_use: Callable[[str], Awaitable[bool]] | None = None
         self.group_inbound: Callable[[InboundMessage], Awaitable[bool]] | None = None
         service.router.im_dispatch = self._dispatch_from_router
-        service.router.owns_channel = lambda ch: self.routing.current.channel(ch) == PRIMARY
+        self.proxy_quality = ProxyQuality()
+        self._wire_router_extras(service.router)
+        service.router.account_id = PRIMARY
+        service.router.owns_channel = lambda ch: self._owns_channel(PRIMARY, ch)
 
     async def close(self):
         for workspace in self._open.values():
             await workspace.close()
         self._open.clear()
+        self.account_proxy.close()
         self._initialized = False
 
     async def initialize(self) -> None:
         if self._initialized:
             return
         await self.routing.load()
+        await self.account_proxy.initialize()
         self.acp_owners = json.loads(await self.service.store.get_kv("acp:accounts") or "{}")
         records = await self._records()
         await self.routing.prune(set(records))
@@ -110,24 +128,49 @@ class AccountManager:
         if status.authenticated and status.vm_id and records[PRIMARY].get("vm_id") != status.vm_id:
             self._remember_primary(records, status)
             await self._write(records)
-        # Restore only accounts with a background role. An unauthenticated route
-        # stays pinned and retries on its own watcher, never on the primary VM.
-        for key, record in records.items():
-            if key == PRIMARY or not (record.get("yolo") or key in self.routing.current.targets()):
-                continue
+        # Restore only accounts with a background role, concurrently: one
+        # slow/broken account must not stall the others (startup decoupling).
+        async def restore(key: str, record: dict) -> None:
             try:
                 login = self._cookie(record)
             except HTTPException:
                 self._expired.add(key)
-                continue
+                return
             gateway = MuseGateway(
                 self._settings(key),
                 proxy_manager=self.proxy,
                 profile_cookie=login,
                 expected_vm=record["vm_id"],
+                account_proxy_resolver=self.account_proxy.resolver_for(key),
             )
-            workspace = await self._workspace(key, gateway, yolo=record.get("yolo", False))
+            try:
+                workspace = await self._workspace(
+                    key, gateway, yolo=record.get("yolo", False))
+            except Exception:
+                await gateway.close()
+                raise
             self._open[key] = workspace
+            # Ready account starts syncing immediately, not after all 7.
+            if self._watch(key, workspace):
+                await workspace.context.watcher.start()
+                workspace.context.router.start_outbox_worker()
+
+        jobs = [
+            restore(key, record) for key, record in records.items()
+            if key != PRIMARY and (
+                record.get("yolo")
+                or key in self.routing.current.targets()
+                or key in self._bot_accounts()
+            )
+        ]
+        results = await asyncio.gather(*jobs, return_exceptions=True)
+        for outcome in results:
+            if isinstance(outcome, BaseException) and not isinstance(
+                outcome, asyncio.CancelledError
+            ):
+                import logging
+                logging.getLogger(__name__).warning(
+                    "account restore failed (%s)", type(outcome).__name__)
         self._initialized = True
 
     def _watch(self, key: str, workspace: _Workspace) -> bool:
@@ -135,16 +178,27 @@ class AccountManager:
             workspace.streams
             or workspace.context.settings.muse_yolo_mode
             or key in self.routing.current.targets()
+            or key in self._bot_accounts()
         )
 
     async def sync_watchers(self) -> None:
         async def sync(key: str, workspace: _Workspace) -> None:
             if self._watch(key, workspace):
                 await workspace.context.watcher.start()
+                workspace.context.router.start_outbox_worker()
             else:
                 await workspace.context.watcher.stop()
 
-        await asyncio.gather(*(sync(key, ws) for key, ws in self._open.items()))
+        results = await asyncio.gather(
+            *(sync(key, ws) for key, ws in list(self._open.items())),
+            return_exceptions=True)
+        for outcome in results:
+            if isinstance(outcome, BaseException) and not isinstance(
+                outcome, asyncio.CancelledError
+            ):
+                import logging
+                logging.getLogger(__name__).warning(
+                    "watcher sync failed (%s)", type(outcome).__name__)
 
     async def settings_changed(self, sections: set[str]) -> None:
         async with self._lock:
@@ -235,8 +289,23 @@ class AccountManager:
             return True
         return await self._dispatch_account(event)
 
+    def _bot_accounts(self) -> set[str]:
+        try:
+            return set(self.service.settings.telegram_bots())
+        except ValueError:
+            return set()
+
+    def _owns_channel(self, key: str, channel) -> bool:
+        # With per-account Telegram bots, only the bot's own account pushes
+        # via Telegram; other channels keep the single routing assignment.
+        if channel.value == "telegram" and len(self._bot_accounts()) > 1:
+            return key in self._bot_accounts()
+        return self.routing.current.channel(channel) == key
+
     async def _dispatch_account(self, event: InboundMessage | ReactionEvent) -> bool:
-        key = self.routing.current.channel(event.channel)
+        # A message arriving via an account's own bot goes straight to
+        # that account, bypassing the single-channel routing assignment.
+        key = event.account_id or self.routing.current.channel(event.channel)
         try:
             if key in self._expired and not (
                 isinstance(event, InboundMessage) and event.text.strip().lower() == "/yolo off"
@@ -450,6 +519,10 @@ class AccountManager:
             if self._initialized:
                 await self.service.store.set_kv("acp:accounts", json.dumps(self.acp_owners))
 
+    def open_contexts(self) -> list[AppContext]:
+        # Every opened account workspace (multi-bot: all 7), primary first.
+        return [self.service, *(ws.context for ws in self._open.values())]
+
     def im_contexts(self) -> list[AppContext]:
         return [
             self.service if key == PRIMARY else self._open[key].context
@@ -464,6 +537,61 @@ class AccountManager:
                 b for b in await ctx.store.list_bindings() if ctx.router.owns_channel(b.channel)
             )
         return bindings
+
+    # ---- C/D/E extras ----
+    def _shared_db(self):
+        return self.service.store.db_path
+
+    def _wire_router_extras(self, router) -> None:
+        router.quota_view = self.quota_view
+        router.shared_db_path = self._shared_db()
+
+    async def quota_view(self) -> dict:
+        records = await self._records()
+        rows = []
+        for key in records:
+            used = self._quota_used(records, key)
+            rows.append({
+                "account_id": key,
+                "connected": key == PRIMARY or key in self._open,
+                "expired": key in self._expired,
+                "quota_used_percent": used,
+                "quota_remaining_percent": (
+                    None if used is None else max(0.0, 100.0 - used)),
+            })
+        ranked = quota_ranking(rows)
+        return {"quota_ranking": ranked,
+                "best_quota_account": best_account(rows),
+                "login_health": login_health(rows)}
+
+    async def extras_health(self) -> dict:
+        view = await self.quota_view()
+        return {**view,
+                "proxy_quality": self.proxy_quality.view(),
+                "recent_tasks": [],  # task orchestration retired 2026-12-20
+                "push_health": await self.push_health()}
+
+    async def push_health(self) -> dict:
+        contexts = [self.service, *(
+            ws.context for ws in self._open.values())]
+        accounts = []
+        totals = {"pending": 0, "sending": 0, "sent": 0,
+                  "dead": 0, "blocked": 0, "due": 0}
+        for ctx in contexts:
+            try:
+                health = await ctx.store.outbox_health(
+                    account_id=ctx.router.account_id)
+            except Exception:
+                health = {"account_id": ctx.router.account_id, "error": "unavailable"}
+            health["push_enabled"] = ctx.router.push_manager.config.enabled
+            health["watcher_last_poll_at"] = (
+                ctx.watcher.last_poll_at.isoformat().replace("+00:00", "Z")
+                if getattr(ctx.watcher, "last_poll_at", None) else None)
+            health["watcher_last_error"] = getattr(ctx.watcher, "last_error", None)
+            accounts.append(health)
+            for field in totals:
+                totals[field] += int(health.get(field) or 0)
+        return {"totals": totals, "accounts": accounts}
 
     def _cipher(self, *, create: bool = False) -> Fernet:
         if self._key:
@@ -506,13 +634,19 @@ class AccountManager:
     def _settings(self, key: str):
         base = self.service.settings
         directory = base.data_dir / ("mock-profiles" if self.mock else "profiles") / key
-        return base.model_copy(
+        # Deep copy: per-account settings must never share nested
+        # mutable state with the primary/global settings object.
+        copied = base.model_copy(
+            deep=True,
             update={
                 "muse_connect_data_dir": directory,
                 "muse_cookie": "",
                 "muse_yolo_mode": False,
             }
         )
+        # Per-bot isolation: allowlist/admin/groups/parse_mode/reactions/
+        # proxy_only/stt/tts overrides for this account only.
+        return apply_bot_config(copied, key)
 
     async def _login(
         self, key: str, cookie: str, expected: str = ""
@@ -522,7 +656,8 @@ class AccountManager:
             gateway = MockMuseGateway(settings, profile_id=key)
             return gateway, await gateway.update_cookie(cookie)
         gateway = MuseGateway(
-            settings, proxy_manager=self.proxy, profile_cookie=cookie, expected_vm=expected
+            settings, proxy_manager=self.proxy, profile_cookie=cookie, expected_vm=expected,
+            account_proxy_resolver=self.account_proxy.resolver_for(key),
         )
         try:
             status = await gateway.verify_profile()
@@ -540,31 +675,41 @@ class AccountManager:
         settings.muse_yolo_mode = yolo
         store = StateStore(Path(":memory:") if self.mock else settings.db_path)
         channels = self.service.channels
-        push = self.service.router.push_manager
+        # Per-account push config: own manager, persisted in this
+        # account's profile store. Never share the primary manager.
+        push = PushConfigManager(settings, account_id=key)
+        # Per-account isolation: own proxy (proxy_only), settings manager,
+        # STT/TTS clients. Never share the primary instances.
+        own_proxy = ProxyManager(settings)
+        own_settings_manager = RuntimeSettingsManager(settings)
         router = MessageRouter(
             settings,
             gateway,
             store,
             channels,
-            proxy_manager=self.proxy,
+            proxy_manager=own_proxy,
             push_manager=push,
-            stt=self.service.stt,
-            tts=self.service.tts,
+            stt=STTClient(settings, proxy_manager=own_proxy),
+            tts=TTSClient(settings, proxy_manager=own_proxy),
+            settings_manager=own_settings_manager,
             started_at=self.service.started_at,
         )
-        router.config_store = self.service.store
-        router.owns_channel = lambda ch: self.routing.current.channel(ch) == key
+        router.config_store = store  # per-account, not primary
+        router.push_store = store
+        router.account_id = key
+        router.owns_channel = lambda ch: self._owns_channel(key, ch)
         router.save_yolo = lambda enabled: self.set_yolo(key, enabled)
+        self._wire_router_extras(router)
 
         async def notify(message):
-            if key in self.routing.current.targets() and any(
+            if (key in self.routing.current.targets() or key in self._bot_accounts()) and any(
                 router.owns_channel(adapter.channel_type) for adapter in channels.all()
             ):
-                await router.handle_proactive_message(message)
-                return
+                return await router.prepare_proactive_message(message)
             await store.record_activity(
                 kind="message", title="Muse 新消息", session_id=message.session_id, channel="web"
             )
+            return []
 
         watcher = MuseWatcher(
             cast(MuseClient, WatcherGateway(router)),
@@ -575,7 +720,8 @@ class AccountManager:
             poll_interval=settings.muse_watch_interval_sec,
             should_include_quoted=lambda: push.config.forward_mode == "all_unhandled",
             should_watch_bound_sessions=lambda: push.config.watch_bound_sessions,
-            on_bound_session_message=router.handle_bound_session_message,
+            on_bound_session_message=router.prepare_bound_session_message,
+            on_push_enqueued=router.after_push_enqueued,
             followup_cursors=lambda: getattr(router.muse, "followup_cursors", dict)(),
             on_followup=router.deliver_followup,
             is_push_enabled=lambda: (
@@ -594,8 +740,13 @@ class AccountManager:
                 store=store,
                 channels=channels,
                 router=router,
+                push_manager=push,
                 muse=gateway,
                 watcher=watcher,
+                settings_manager=own_settings_manager,
+                stt=router.stt,
+                tts=router.tts,
+                proxy_manager=own_proxy,
                 acp_threads={},
                 onebot_adapter=None,
             ),
@@ -607,11 +758,16 @@ class AccountManager:
             if reload is not None:
                 await reload()
 
-        workspace.proxy_manager = self.proxy
+        workspace.proxy_manager = own_proxy
         workspace.proxy_listener = reload_proxy
-        self.proxy.add_change_listener(reload_proxy)
+        own_proxy.add_change_listener(reload_proxy)
         try:
             await store.initialize()
+            await own_proxy.load_from_store(store)
+            await own_settings_manager.load_from_store(store)
+            await push.load_from_store(
+                store, seed=self.service.router.push_manager.config
+            )
         except BaseException:
             await workspace.close()
             raise

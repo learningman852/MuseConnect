@@ -75,12 +75,18 @@ def normalize_push_route(route: PushRoute | dict[str, Any]) -> PushRoute:
             raise ValueError("请输入有效的话题 ID。")
 
     channel, scope = ChannelType(channel), ChatScope(scope)
+    account_id = route.get("account_id")
+    account_id = account_id.strip() if isinstance(account_id, str) and account_id.strip() else None
+    route_id = make_route_id(channel, scope, chat_id, thread_id)
+    if account_id and account_id != "default":
+        route_id = f"{route_id}:acct:{account_id}"
     return PushRoute(
-        route_id=make_route_id(channel, scope, chat_id, thread_id),
+        route_id=route_id,
         channel=channel,
         scope=scope,
         chat_id=chat_id,
         thread_id=thread_id,
+        account_id=account_id,
         label=route.get("label", ""),
         enabled=route.get("enabled", True),
     )
@@ -137,8 +143,15 @@ def _validate_config(data: dict[str, Any]) -> ProactivePushConfig:
 
 
 class PushConfigManager:
-    def __init__(self, settings: Settings) -> None:
+    """Proactive-push config for ONE Muse account.
+
+    Each account owns its own manager persisted in its own profile store,
+    so /push on|off in one bot never affects the other accounts.
+    """
+
+    def __init__(self, settings: Settings, account_id: str = "default") -> None:
         self._settings = settings
+        self.account_id = account_id
         self._defaults = ProactivePushConfig(
             enabled=settings.proactive_push_enabled,
             channels=list(dict.fromkeys(c for c in settings.push_targets if c in IM_CHANNELS)),
@@ -159,17 +172,57 @@ class PushConfigManager:
     def config(self) -> ProactivePushConfig:
         return self._config
 
-    async def load_from_store(self, store: StateStore) -> ProactivePushConfig:
+    async def load_from_store(
+        self, store: StateStore, seed: ProactivePushConfig | None = None
+    ) -> ProactivePushConfig:
         async with self._lock:
             raw = await store.get_kv(_CONFIG_KEY)
+            if raw is None and seed is not None:
+                # First run for this account: inherit channels/routes/mode
+                # from the primary config, but start enabled — the old
+                # global switch must not silently mute a new account.
+                seeded = seed.model_copy(
+                    deep=True,
+                    update={
+                        "enabled": True,
+                        "routes": [
+                            route
+                            for route in seed.routes
+                            if route.account_id == self.account_id
+                        ],
+                    },
+                )
+                await self._save(store, _validate_config(seeded.model_dump()))
+                _LOG.info(
+                    "push.config_seeded account=%s enabled=True routes=%d",
+                    self.account_id, len(self._config.routes),
+                )
+                return self._config
             if raw is None:
                 self._config = self._defaults.model_copy(deep=True)
             else:
-                data = json.loads(raw)
-                if not isinstance(data, dict):
-                    raise ValueError("已保存的推送配置应为对象。")
-                self._config = _validate_config(data)
+                try:
+                    data = json.loads(raw)
+                    if not isinstance(data, dict):
+                        raise ValueError("已保存的推送配置应为对象。")
+                    self._config = _validate_config(data)
+                except Exception:
+                    # Fail closed and loud: a corrupt persisted config must
+                    # never silently become "push off, keep consuming".
+                    _LOG.exception("push.config_load_failed persisted config invalid")
+                    raise
             self.persisted = raw is not None
+            _LOG.info(
+                "push.config_loaded account=%s enabled=%s persisted=%s channels=%s routes=%d",
+                self.account_id, self._config.enabled, self.persisted,
+                ",".join(self._config.channels), len(self._config.routes),
+            )
+            if not self._config.enabled:
+                _LOG.warning(
+                    "push.config_loaded account=%s enabled=false: proactive messages "
+                    "will NOT be forwarded until re-enabled",
+                    self.account_id,
+                )
             return self._config
 
     async def _save(self, store: StateStore, config: ProactivePushConfig) -> ProactivePushConfig:
@@ -186,8 +239,15 @@ class PushConfigManager:
 
     async def update(self, store: StateStore, patch: dict[str, Any]) -> ProactivePushConfig:
         async with self._lock:
-            config = _validate_config(self._config.model_dump() | patch)
-            return await self._save(store, config)
+            previous = self._config
+            config = _validate_config(previous.model_dump() | patch)
+            saved = await self._save(store, config)
+            _LOG.info(
+                "push.config_updated account=%s enabled %s->%s channels=%s routes=%d",
+                self.account_id, previous.enabled, saved.enabled,
+                ",".join(saved.channels), len(saved.routes),
+            )
+            return saved
 
     async def add_route(self, store: StateStore, route: PushRoute) -> tuple[PushRoute, bool]:
         route = normalize_push_route(route)
@@ -244,7 +304,7 @@ class PushConfigManager:
             and statuses[channel].enabled
             and (not connected_only or statuses[channel].connected)
         ]
-        targets: dict[tuple[ChannelType, ChatScope, str, str | None], dict[str, Any]] = {}
+        targets: dict[tuple, dict[str, Any]] = {}
 
         def add(
             channel: ChannelType,
@@ -253,14 +313,16 @@ class PushConfigManager:
             thread_id: str | None,
             source: str,
             label: str = "",
+            account_id: str | None = None,
         ) -> None:
             targets.setdefault(
-                (channel, scope, chat_id, thread_id),
+                (channel, scope, chat_id, thread_id, account_id),
                 dict(
                     channel=channel,
                     scope=scope,
                     chat_id=chat_id,
                     thread_id=thread_id,
+                    account_id=account_id,
                     label=label,
                     source=source,
                 ),
@@ -273,7 +335,13 @@ class PushConfigManager:
                 and (only_route_ids is None or route.route_id in only_route_ids)
             ):
                 add(
-                    route.channel, route.scope, route.chat_id, route.thread_id, "route", route.label
+                    route.channel,
+                    route.scope,
+                    route.chat_id,
+                    route.thread_id,
+                    "route",
+                    route.label,
+                    route.account_id,
                 )
 
         if only_route_ids is None:

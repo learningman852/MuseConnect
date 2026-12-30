@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.11"
 resolution-markers = [
     "python_full_version >= '3.15' and platform_python_implementation != 'PyPy'",
@@ -1132,6 +1132,7 @@ dependencies = [
     { name = "pydantic-settings" },
     { name = "python-multipart" },
     { name = "python-socks" },
+    { name = "pyyaml" },
     { name = "selenium" },
     { name = "silk-python" },
     { name = "uvicorn", extra = ["standard"] },
@@ -1160,6 +1161,7 @@ requires-dist = [
     { name = "pydantic-settings", specifier = ">=2.6.0" },
     { name = "python-multipart", specifier = ">=0.0.12" },
     { name = "python-socks", extras = ["asyncio"], specifier = ">=2.7.0" },
+    { name = "pyyaml", specifier = ">=6.0" },
     { name = "selenium", specifier = "==4.55.0" },
     { name = "silk-python", specifier = ">=0.2.9" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.32.0" },

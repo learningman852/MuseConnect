@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
@@ -133,6 +134,26 @@ CREATE TABLE IF NOT EXISTS activity_events (
 );
 
 CREATE INDEX IF NOT EXISTS idx_activity_created ON activity_events(id DESC);
+
+CREATE TABLE IF NOT EXISTS push_outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    dedup_key TEXT NOT NULL UNIQUE,
+    account_id TEXT NOT NULL DEFAULT 'default',
+    channel TEXT NOT NULL,
+    scope TEXT NOT NULL DEFAULT 'private',
+    chat_id TEXT NOT NULL,
+    thread_id TEXT NOT NULL DEFAULT '',
+    payload_json TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'pending',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_at REAL NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    error_class TEXT NOT NULL DEFAULT '',
+    lease_token TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_push_outbox_due ON push_outbox(state, next_at);
 """
 
 SCHEMA_VERSION = 1
@@ -175,8 +196,19 @@ class StateStore:
             )
         await self._conn.execute("PRAGMA foreign_keys=ON")
         await self._conn.executescript(SCHEMA_SQL)
+        await self._migrate_outbox_columns()
         await self._migrate()
         await self._conn.commit()
+
+    async def _migrate_outbox_columns(self) -> None:
+        cursor = await self.conn.execute("PRAGMA table_info(push_outbox)")
+        cols = {row[1] for row in await cursor.fetchall()}
+        for name, ddl in (
+            ("error_class", "ALTER TABLE push_outbox ADD COLUMN error_class TEXT NOT NULL DEFAULT ''"),
+            ("lease_token", "ALTER TABLE push_outbox ADD COLUMN lease_token TEXT NOT NULL DEFAULT ''"),
+        ):
+            if name not in cols:
+                await self.conn.execute(ddl)
 
     async def _migrate(self) -> None:
         cursor = await self.conn.execute("PRAGMA user_version")
@@ -346,6 +378,229 @@ class StateStore:
             )
             row = await cursor.fetchone()
         return row is not None
+
+
+    # ---- push outbox (transactional enqueue-first delivery queue) ----
+    async def _outbox_insert(self, db: aiosqlite.Connection, row: dict[str, Any]) -> int:
+        now = utc_now().isoformat()
+        cur = await db.execute(
+            "INSERT OR IGNORE INTO push_outbox (dedup_key, account_id, channel, scope,"
+            " chat_id, thread_id, payload_json, state, attempts, next_at, error_class,"
+            " created_at, updated_at) VALUES (?,?,?,?,?,?,?, ?,0,?,?,?,?)",
+            (row["dedup_key"], row["account_id"], row["channel"], row["scope"],
+             row["chat_id"], row.get("thread_id") or "",
+             json.dumps(row["payload"], ensure_ascii=False),
+             row.get("state") or "pending", time.time(),
+             row.get("error_class") or "", now, now))
+        return cur.rowcount
+
+    async def outbox_enqueue(self, *, dedup_key: str, account_id: str, channel: str,
+                             scope: str, chat_id: str, thread_id: str,
+                             payload: dict[str, Any]) -> bool:
+        """Insert a pending delivery; False if an identical one already exists."""
+        async with self._lock:
+            added = await self._outbox_insert(self.conn, dict(
+                dedup_key=dedup_key, account_id=account_id, channel=channel,
+                scope=scope, chat_id=chat_id, thread_id=thread_id, payload=payload))
+            await self.conn.commit()
+            return added > 0
+
+    async def consume_push_event(
+        self, *, event_key: str, origin_channel: str = "watcher",
+        cursor_key: str | None = None, cursor_seq: int | None = None,
+        rows: list[dict[str, Any]] | None = None,
+    ) -> tuple[bool, int]:
+        """Atomically mark an event handled, enqueue its push rows and advance
+        the watcher cursor. Either all of it lands or none does, so a crash
+        or DB error can neither lose the message nor replay it.
+        Returns (newly_handled, rows_inserted)."""
+        now = utc_now().isoformat()
+        async with self.transaction() as db:
+            cur = await db.execute(
+                "INSERT OR IGNORE INTO handled_events (event_key, origin_channel, created_at)"
+                " VALUES (?, ?, ?)", (event_key, origin_channel, now))
+            if cur.rowcount == 0:
+                return False, 0
+            inserted = 0
+            for row in rows or []:
+                inserted += await self._outbox_insert(db, row)
+            if cursor_key is not None and cursor_seq is not None:
+                # Monotonic cursor: never move backwards on replay.
+                await db.execute(
+                    "INSERT INTO kv_state (key, value, updated_at) VALUES (?, ?, ?)"
+                    " ON CONFLICT(key) DO UPDATE SET"
+                    " value = CAST(MAX(CAST(kv_state.value AS INTEGER),"
+                    " CAST(excluded.value AS INTEGER)) AS TEXT),"
+                    " updated_at = excluded.updated_at",
+                    (cursor_key, str(cursor_seq), now))
+            return True, inserted
+
+    async def outbox_due(self, *, account_id: str, limit: int = 20) -> list[dict[str, Any]]:
+        async with self._lock:
+            cur = await self.conn.execute(
+                "SELECT * FROM push_outbox WHERE account_id=?"
+                " AND state IN ('pending','sending') AND next_at<=?"
+                " ORDER BY id LIMIT ?",
+                (account_id, time.time(), limit))
+            rows = await cur.fetchall()
+        return [dict(r) for r in rows]
+
+    async def outbox_claim(self, row_id: int, *, lease_token: str,
+                           lease_sec: float = 180.0) -> bool:
+        """Atomically claim a due row; only one worker can win."""
+        async with self._lock:
+            cur = await self.conn.execute(
+                "UPDATE push_outbox SET state='sending', lease_token=?, next_at=?,"
+                " updated_at=? WHERE id=? AND state IN ('pending','sending')"
+                " AND next_at<=?",
+                (lease_token, time.time() + lease_sec, utc_now().isoformat(),
+                 row_id, time.time()))
+            await self.conn.commit()
+            return cur.rowcount > 0
+
+    async def outbox_mark_sent(self, row_id: int, *, lease_token: str = "") -> bool:
+        async with self._lock:
+            cur = await self.conn.execute(
+                "UPDATE push_outbox SET state='sent', lease_token='', updated_at=?"
+                " WHERE id=? AND (?='' OR lease_token=?)",
+                (utc_now().isoformat(), row_id, lease_token, lease_token))
+            await self.conn.commit()
+            return cur.rowcount > 0
+
+    async def outbox_mark_retry(self, row_id: int, *, attempts: int, delay: float,
+                                error: str, dead: bool = False,
+                                state: str | None = None, error_class: str = "",
+                                lease_token: str = "") -> bool:
+        final_state = state or ("dead" if dead else "pending")
+        async with self._lock:
+            cur = await self.conn.execute(
+                "UPDATE push_outbox SET state=?, attempts=?, next_at=?, last_error=?,"
+                " error_class=?, lease_token='', updated_at=? WHERE id=?"
+                " AND (?='' OR lease_token=?)",
+                (final_state, attempts, time.time() + delay, error[:500],
+                 error_class, utc_now().isoformat(), row_id, lease_token, lease_token))
+            await self.conn.commit()
+            return cur.rowcount > 0
+
+    async def outbox_update_payload(self, row_id: int, payload: dict[str, Any]) -> None:
+        async with self._lock:
+            await self.conn.execute(
+                "UPDATE push_outbox SET payload_json=?, updated_at=? WHERE id=?",
+                (json.dumps(payload, ensure_ascii=False), utc_now().isoformat(), row_id))
+            await self.conn.commit()
+
+    async def outbox_prune(self, *, sent_days: int = 14, dead_days: int = 30) -> int:
+        """Drop old sent/dead rows. Pending/sending/blocked are never pruned."""
+        now = utc_now()
+        sent_before = (now - timedelta(days=sent_days)).isoformat()
+        dead_before = (now - timedelta(days=dead_days)).isoformat()
+        async with self._lock:
+            cur = await self.conn.execute(
+                "DELETE FROM push_outbox WHERE"
+                " (state='sent' AND updated_at<?)"
+                " OR (state='dead' AND updated_at<?)",
+                (sent_before, dead_before))
+            await self.conn.commit()
+            return cur.rowcount
+
+    async def outbox_pending_count(self, *, account_id: str) -> int:
+        async with self._lock:
+            cur = await self.conn.execute(
+                "SELECT COUNT(*) FROM push_outbox WHERE account_id=? AND state='pending'",
+                (account_id,))
+            row = await cur.fetchone()
+        return int(row[0]) if row else 0
+
+    async def outbox_health(self, *, account_id: str) -> dict[str, Any]:
+        now = time.time()
+        async with self._lock:
+            cur = await self.conn.execute(
+                "SELECT state, COUNT(*), MIN(created_at), MIN(next_at),"
+                " MAX(updated_at) FROM push_outbox WHERE account_id=? GROUP BY state",
+                (account_id,))
+            grouped = {r[0]: r for r in await cur.fetchall()}
+            cur = await self.conn.execute(
+                "SELECT COUNT(*) FROM push_outbox WHERE account_id=?"
+                " AND state='pending' AND next_at<=?", (account_id, now))
+            due = int((await cur.fetchone())[0])
+            cur = await self.conn.execute(
+                "SELECT last_error, error_class FROM push_outbox WHERE account_id=?"
+                " AND last_error<>'' ORDER BY updated_at DESC LIMIT 1", (account_id,))
+            last = await cur.fetchone()
+            cur = await self.conn.execute(
+                "SELECT error_class, COUNT(*) FROM push_outbox WHERE account_id=?"
+                " AND state IN ('blocked','dead') AND error_class<>''"
+                " GROUP BY error_class", (account_id,))
+            by_class = {r[0]: int(r[1]) for r in await cur.fetchall()}
+        def count(state: str) -> int:
+            row = grouped.get(state)
+            return int(row[1]) if row else 0
+        pending_row = grouped.get("pending")
+        oldest = pending_row[2] if pending_row else None
+        next_at = pending_row[3] if pending_row else None
+        return {
+            "account_id": account_id,
+            "pending": count("pending"), "sending": count("sending"),
+            "sent": count("sent"), "dead": count("dead"),
+            "blocked": count("blocked"), "due": due,
+            "oldest_pending_at": oldest,
+            "next_at": next_at,
+            "last_error": (last[0][:200] if last else ""),
+            "last_error_class": (last[1] if last else ""),
+            "blocked_by_class": by_class,
+        }
+
+    async def outbox_requeue(self, *, account_id: str,
+                             row_id: int | None = None) -> int:
+        """Manual recovery: blocked/dead rows back to pending."""
+        async with self._lock:
+            if row_id is not None:
+                cur = await self.conn.execute(
+                    "UPDATE push_outbox SET state='pending', attempts=0, next_at=?,"
+                    " lease_token='', updated_at=? WHERE id=? AND account_id=?"
+                    " AND state IN ('blocked','dead')",
+                    (time.time(), utc_now().isoformat(), row_id, account_id))
+            else:
+                cur = await self.conn.execute(
+                    "UPDATE push_outbox SET state='pending', attempts=0, next_at=?,"
+                    " lease_token='', updated_at=? WHERE account_id=?"
+                    " AND state IN ('blocked','dead')",
+                    (time.time(), utc_now().isoformat(), account_id))
+            await self.conn.commit()
+            return cur.rowcount
+
+    async def outbox_discard_pending(self, *, account_id: str) -> int:
+        """Push switched off: queued-but-unsent rows are discarded (user rule)."""
+        async with self._lock:
+            cur = await self.conn.execute(
+                "UPDATE push_outbox SET state='dead', error_class='disabled',"
+                " last_error='push disabled', lease_token='', updated_at=?"
+                " WHERE account_id=? AND state='pending'",
+                (utc_now().isoformat(), account_id))
+            await self.conn.commit()
+            return cur.rowcount
+
+    async def outbox_protected_media(self) -> set[str]:
+        """Persisted blob names referenced by unfinished rows (GC keep-set)."""
+        names: set[str] = set()
+        async with self._lock:
+            cur = await self.conn.execute(
+                "SELECT payload_json FROM push_outbox"
+                " WHERE state IN ('pending','sending','blocked')")
+            rows = await cur.fetchall()
+        for (raw,) in rows:
+            try:
+                payload = json.loads(raw)
+            except ValueError:
+                continue
+            for att in payload.get("attachments") or []:
+                if not isinstance(att, dict):
+                    continue
+                for key in ("persisted_rel", "local_path"):
+                    if att.get(key):
+                        names.add(Path(str(att[key])).name)
+        return names
+
 
     async def record_activity(
         self,

@@ -172,8 +172,18 @@ def create_group_chat_router(
     async def candidates(group_id: str):
         await manager.get_group(group_id)
         found: dict[str, dict] = {}
-        for route in manager.service.router.push_manager.config.routes:
-            found[route.route_id] = {**route.model_dump(mode="json"), "source": "push_route"}
+        # Per-account push configs: aggregate every account's routes,
+        # tagged with the owning account (never only the primary's).
+        for ctx in accounts.open_contexts():
+            for route in ctx.router.push_manager.config.routes:
+                found.setdefault(
+                    f"{ctx.router.account_id}:{route.route_id}",
+                    {
+                        **route.model_dump(mode="json"),
+                        "account_id": ctx.router.account_id,
+                        "source": "push_route",
+                    },
+                )
         for item in await accounts.im_bindings():
             if item.channel not in IM_CHANNELS:
                 continue

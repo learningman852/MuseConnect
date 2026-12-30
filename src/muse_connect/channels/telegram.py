@@ -17,7 +17,8 @@ from uuid import uuid4
 
 import httpx
 
-from muse_connect.channels.base import ChannelAdapter
+from muse_connect.channels.base import ChannelAdapter, channel_account_context
+from muse_connect.channels.video_probe import probe_video
 from muse_connect.config import Settings
 from muse_connect.core.formatter import (
     markdown_to_telegram_html,
@@ -39,6 +40,7 @@ from muse_connect.proxy import ProxyManager, ProxyRequiredError
 
 logger = logging.getLogger(__name__)
 
+
 _API_ROOT = "https://api.telegram.org"
 _BOT_TOKEN_URL = re.compile(r"(https://api\.telegram\.org/(?:file/)?bot)[^/\s]+")
 _INITIAL_BACKOFF = 1.0
@@ -53,7 +55,10 @@ _MEDIA_FIELDS = {
 _UPLOAD_ACTIONS = {
     AttachmentKind.IMAGE: "upload_photo",
     AttachmentKind.VOICE: "upload_voice",
+    AttachmentKind.VIDEO: "upload_video",
 }
+# Telegram Bot API caps bot uploads at 50 MB.
+_MAX_BOT_UPLOAD_BYTES = 50 * 1024 * 1024
 _USER_COMMANDS = {
     "start": "开始使用 MuseConnect",
     "help": "查看帮助和当前会话",
@@ -88,6 +93,23 @@ class _BotTokenFilter(logging.Filter):
 
 
 _BOT_TOKEN_FILTER = _BotTokenFilter()
+
+
+class _PartialDeliveryError(RuntimeError):
+    """Some parts delivered, some attachments failed.
+
+    Carries the failed attachments so the outbox retries only those,
+    never re-sending attachments that already went out.
+    """
+
+    def __init__(self, message: str, *, failed_attachments: list | None = None,
+                 status_code: int | None = None, retry_after: int = 0) -> None:
+        super().__init__(message)
+        self.failed_attachments = list(failed_attachments or [])
+        # Carry the first cause's classification so the outbox can tell
+        # blocked (403) from rate-limited (429) from transient (5xx).
+        self.status_code = status_code
+        self.retry_after = retry_after
 
 
 class _TelegramAPIError(RuntimeError):
@@ -181,9 +203,20 @@ class TelegramAdapter(ChannelAdapter):
     supports_reactions = True
     supports_typing_heartbeat = True
 
-    def __init__(self, settings: Settings, *, proxy_manager: ProxyManager | None = None) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        proxy_manager: ProxyManager | None = None,
+        bot_token: str | None = None,
+        account_id: str | None = None,
+    ) -> None:
         super().__init__()
         self._settings = settings
+        self._bot_token = (
+            bot_token if bot_token is not None else settings.telegram_bot_token
+        ).strip()
+        self.account_id = account_id
         self._proxy_manager = proxy_manager or ProxyManager(settings)
         self.bot_id: int | None = None
         self.bot_username: str | None = None
@@ -194,7 +227,7 @@ class TelegramAdapter(ChannelAdapter):
         self._client_config = self._proxy_manager.config
         self._poll_task: asyncio.Task[None] | None = None
         self._inbound_tasks: set[asyncio.Task[None]] = set()
-        if settings.telegram_bot_token:
+        if self._bot_token:
             logging.getLogger("httpx").addFilter(_BOT_TOKEN_FILTER)
 
     def _new_client(self) -> httpx.AsyncClient:
@@ -250,7 +283,7 @@ class TelegramAdapter(ChannelAdapter):
         *,
         files: dict[str, tuple[str, bytes | BinaryIO, str]] | None = None,
     ) -> Any:
-        token = self._settings.telegram_bot_token
+        token = self._bot_token
         if not token:
             raise _TelegramAPIError("Telegram bot token is not configured")
         url = f"{_API_ROOT}/bot{token}/{method}"
@@ -286,7 +319,7 @@ class TelegramAdapter(ChannelAdapter):
         return payload.get("result")
 
     async def sync_commands(self) -> dict[str, Any]:
-        if not self.status().connected or not self._settings.telegram_bot_token:
+        if not self.status().connected or not self._bot_token:
             return {
                 "ok": False,
                 "synced": False,
@@ -356,7 +389,7 @@ class TelegramAdapter(ChannelAdapter):
     async def start(self) -> None:
         if not self._settings.telegram_enabled or (self._poll_task and not self._poll_task.done()):
             return
-        if not self._settings.telegram_bot_token:
+        if not self._bot_token:
             self._last_error = "Telegram bot token is not configured"
             return
         self.bot_id = None
@@ -527,6 +560,7 @@ class TelegramAdapter(ChannelAdapter):
                 reply_to_sender=_display_name(reply_sender),
                 attachments=attachments,
                 mentioned_bot=mentioned,
+                account_id=self.account_id,
                 is_voice_input="voice" in message,
                 raw=update,
             )
@@ -559,6 +593,7 @@ class TelegramAdapter(ChannelAdapter):
                 message_id=str(message["message_id"]),
                 text=command,
                 mentioned_bot=True,
+                account_id=self.account_id,
                 raw=update,
             )
         )
@@ -584,6 +619,7 @@ class TelegramAdapter(ChannelAdapter):
                     thread_id=_thread_id(reaction),
                     message_id=str(reaction["message_id"]),
                     user_id=str(user_id),
+                    account_id=self.account_id,
                     added_emojis=added,
                     removed_emojis=removed,
                     raw=update | {"user_name": _display_name(sender)},
@@ -599,7 +635,7 @@ class TelegramAdapter(ChannelAdapter):
         if not isinstance(file_path, str) or not file_path:
             raise _TelegramAPIError("Telegram getFile returned no download path")
         url = (
-            f"{_API_ROOT}/file/bot{self._settings.telegram_bot_token}/{quote(file_path, safe='/')}"
+            f"{_API_ROOT}/file/bot{self._bot_token}/{quote(file_path, safe='/')}"
         )
         try:
             async with self._http() as client:
@@ -660,6 +696,8 @@ class TelegramAdapter(ChannelAdapter):
         keyboard = {"reply_markup": {"inline_keyboard": message.buttons}} if message.buttons else {}
 
         first_id = interactive_id = None
+        attachment_errors: list[Exception] = []
+        failed_attachments: list[Attachment] = []
         for index, chunk in enumerate(chunks):
             markup = keyboard if index == len(chunks) - 1 else {}
             sent_id = _message_id(
@@ -681,10 +719,36 @@ class TelegramAdapter(ChannelAdapter):
             media_params.update(markup)
             if index == 0 and caption is not None:
                 media_params["caption"] = caption
-            sent_id = await self._send_attachment(media_params, attachment)
+            try:
+                sent_id = await self._send_attachment(media_params, attachment)
+            except Exception as exc:
+                # One bad attachment must not block the rest; surface after loop.
+                # Log status/detail (token already redacted in _api) so a
+                # rejected sendVideo is diagnosable instead of a bare type name.
+                logger.warning(
+                    "Telegram attachment failed account=%s file=%s kind=%s "
+                    "size=%s error=%s status=%s retry_after=%s detail=%s",
+                    self.account_id, attachment.filename, attachment.kind,
+                    attachment.size_bytes, type(exc).__name__,
+                    getattr(exc, "status_code", None),
+                    getattr(exc, "retry_after", None),
+                    str(exc)[:200],
+                )
+                attachment_errors.append(exc)
+                failed_attachments.append(attachment)
+                continue
             first_id = first_id or sent_id
             if markup:
                 interactive_id = sent_id
+        if attachment_errors and not first_id:
+            raise attachment_errors[0]
+        if attachment_errors:
+            # Text/other parts went out; caller queues only failed attachments.
+            raise _PartialDeliveryError(
+                str(attachment_errors[0]), failed_attachments=failed_attachments,
+                status_code=getattr(attachment_errors[0], "status_code", None),
+                retry_after=getattr(attachment_errors[0], "retry_after", 0) or 0,
+            ) from attachment_errors[0]
         # Interactive callers need the ID of the card that holds the keyboard.
         return interactive_id or first_id
 
@@ -730,6 +794,13 @@ class TelegramAdapter(ChannelAdapter):
             suffix = Path(urlsplit(attachment.url).path).suffix.lower()
         if attachment.kind == AttachmentKind.IMAGE:
             method, field = "sendPhoto", "photo"
+        elif attachment.kind == AttachmentKind.VIDEO or suffix in (
+            ".mp4",
+            ".mov",
+            ".webm",
+            ".mkv",
+        ):
+            method, field = "sendVideo", "video"
         elif attachment.kind == AttachmentKind.VOICE and suffix == ".ogg":
             method, field = "sendVoice", "voice"
         elif attachment.kind in (AttachmentKind.VOICE, AttachmentKind.AUDIO):
@@ -738,22 +809,75 @@ class TelegramAdapter(ChannelAdapter):
             method, field = "sendDocument", "document"
 
         mime_type = mimetypes.guess_type(f"media{suffix}")[0] or attachment.mime_type
-        if path is not None:
-            with path.open("rb") as file:
-                result = await self._formatted_api(
-                    method, params, field="caption", files={field: (filename, file, mime_type)}
+        size = path.stat().st_size if path is not None else attachment.size_bytes
+        if size and size > _MAX_BOT_UPLOAD_BYTES:
+            # Over the Bot API upload cap: tell the user instead of failing silently.
+            note = (
+                f"附件 {filename} 约 {size / 1024 / 1024:.0f} MB，"
+                "超过 Telegram bot 50 MB 上限，请在 Muse 中查看原文件。"
+            )
+            result = await self._api("sendMessage", {**params, "text": note})
+            return _message_id(result)
+
+        # Telegram guesses aspect ratio without width/height and stretches
+        # rotated / non-square-pixel videos. Probe local bytes (never URL
+        # attachments) and pass real display dimensions to sendVideo only;
+        # probing failure sends without dimensions instead of blocking.
+        video_params: dict[str, Any] = {}
+        if method == "sendVideo" and (path is not None or attachment.data_b64):
+            source: Any = path
+            if source is None:
+                source = base64.b64decode(attachment.data_b64, validate=True)
+            info = await asyncio.to_thread(probe_video, source)
+            if info is not None:
+                if info.width and info.height:
+                    video_params["width"] = info.width
+                    video_params["height"] = info.height
+                if info.duration:
+                    video_params["duration"] = info.duration
+                if info.moov_before_mdat:
+                    video_params["supports_streaming"] = True
+
+        async def _upload(
+            upload_method: str,
+            upload_field: str,
+            extra: dict[str, Any] | None = None,
+        ) -> Any:
+            merged = {**params, **(extra or {})}
+            if path is not None:
+                with path.open("rb") as file:
+                    return await self._formatted_api(
+                        upload_method,
+                        merged,
+                        field="caption",
+                        files={upload_field: (filename, file, mime_type)},
+                    )
+            if attachment.data_b64:
+                content = base64.b64decode(attachment.data_b64, validate=True)
+                return await self._formatted_api(
+                    upload_method,
+                    merged,
+                    field="caption",
+                    files={upload_field: (filename, content, mime_type)},
                 )
-        elif attachment.data_b64:
-            content = base64.b64decode(attachment.data_b64, validate=True)
-            result = await self._formatted_api(
-                method, params, field="caption", files={field: (filename, content, mime_type)}
-            )
-        elif attachment.url:
-            result = await self._formatted_api(
-                method, {**params, field: attachment.url}, field="caption"
-            )
-        else:
+            if attachment.url and not attachment.url.startswith("/"):
+                return await self._formatted_api(
+                    upload_method, {**merged, upload_field: attachment.url}, field="caption"
+                )
             raise ValueError(f"No file or URL for {filename}")
+
+        try:
+            result = await _upload(method, field, video_params or None)
+        except _TelegramAPIError as exc:
+            # Only format rejections (400) fall back; 502/timeout/429 must
+            # propagate so the outbox retries instead of risking duplicates.
+            if method == "sendDocument" or exc.status_code != 400:
+                raise
+            # e.g. sendVideo rejecting an unusual codec: retry as a plain document.
+            logger.warning(
+                "Telegram %s failed for %s; retrying as sendDocument", method, filename
+            )
+            result = await _upload("sendDocument", "document")
         return _message_id(result)
 
     async def send_chat_action(
@@ -900,8 +1024,179 @@ class TelegramAdapter(ChannelAdapter):
             connected=connected,
             detail=detail,
             extra={
+                "account_id": self.account_id,
                 "bot_id": self.bot_id,
                 "bot_username": self.bot_username,
                 "last_error": self._last_error,
+            },
+        )
+
+
+class MultiTelegramAdapter(ChannelAdapter):
+    """One Telegram channel, one bot per Muse account.
+
+    Each account gets an independent TelegramAdapter worker (own token,
+    polling task, offset and backoff), so one bot failing never blocks
+    the others. Outbound calls pick the worker by, in order:
+    OutboundMessage.account_id, channel_account_context, "default",
+    then the first configured bot.
+    """
+
+    channel_type = ChannelType.TELEGRAM
+    supports_reactions = True
+    supports_typing_heartbeat = True
+
+    def __init__(
+        self,
+        settings: Settings,
+        bots: dict[str, str],
+        *,
+        proxy_manager: ProxyManager | None = None,
+    ) -> None:
+        super().__init__()
+        if not bots:
+            raise ValueError("MultiTelegramAdapter 需要至少一个账号 bot。")
+        self._settings = settings
+        from muse_connect.core.extras import apply_bot_config
+        self._workers: dict[str, TelegramAdapter] = {
+            account_id: TelegramAdapter(
+                apply_bot_config(settings, account_id),
+                proxy_manager=proxy_manager,
+                bot_token=token,
+                account_id=account_id,
+            )
+            for account_id, token in bots.items()
+        }
+
+    @property
+    def account_ids(self) -> list[str]:
+        return list(self._workers)
+
+    def for_account(self, account_id: str | None) -> TelegramAdapter:
+        if account_id:
+            worker = self._workers.get(account_id)
+            if worker is None:
+                # Explicit but unknown account: never fall back to another
+                # account's bot (cross-account delivery). Fail closed.
+                raise ValueError(
+                    f"Telegram bot 未绑定账号 {account_id}，拒绝回退到其他 bot。"
+                )
+            return worker
+        # No account identity at all (legacy/auxiliary calls such as typing):
+        # keep the historical default, but make it visible in logs.
+        logger.warning(
+            "Telegram multi-bot call without account_id; using default bot. "
+            "Callers should pass account_id explicitly."
+        )
+        if "default" in self._workers:
+            return self._workers["default"]
+        return next(iter(self._workers.values()))
+
+    def _worker(self, account_id: str | None = None) -> TelegramAdapter:
+        return self.for_account(account_id or channel_account_context.get())
+
+    def set_inbound_handler(self, handler: Any) -> None:
+        super().set_inbound_handler(handler)
+        for worker in self._workers.values():
+            worker.set_inbound_handler(handler)
+
+    def set_reaction_handler(self, handler: Any) -> None:
+        super().set_reaction_handler(handler)
+        for worker in self._workers.values():
+            worker.set_reaction_handler(handler)
+
+    async def start(self) -> None:
+        # Start concurrently; a failing bot records its own error and
+        # retries in its poll loop without affecting the others.
+        await asyncio.gather(
+            *(worker.start() for worker in self._workers.values()),
+            return_exceptions=True,
+        )
+
+    async def stop(self) -> None:
+        await asyncio.gather(
+            *(worker.stop() for worker in self._workers.values()),
+            return_exceptions=True,
+        )
+
+    async def reload_proxy(self, config: Any = None) -> None:
+        await asyncio.gather(
+            *(worker.reload_proxy(config) for worker in self._workers.values()),
+            return_exceptions=True,
+        )
+
+    async def sync_commands(self) -> dict[str, Any]:
+        results = await asyncio.gather(
+            *(worker.sync_commands() for worker in self._workers.values()),
+            return_exceptions=True,
+        )
+        errors = [
+            str(result.get("detail") or result)
+            for result in results
+            if isinstance(result, BaseException) or not result.get("ok")
+        ]
+        return {
+            "ok": not errors,
+            "synced": not errors,
+            "detail": "；".join(errors) if errors else "已同步全部账号 bot 的命令菜单",
+            "scopes": [],
+        }
+
+    async def send(self, message: OutboundMessage) -> str | None:
+        return await self._worker(message.account_id).send(message)
+
+    async def send_chat_action(self, chat_id: str, action: str = "typing", **kwargs: Any) -> None:
+        await self._worker().send_chat_action(chat_id, action, **kwargs)
+
+    async def send_typing(self, chat_id: str, scope: ChatScope = ChatScope.PRIVATE, **kwargs: Any) -> None:
+        await self._worker().send_typing(chat_id, scope, **kwargs)
+
+    async def set_reaction(self, chat_id: str, message_id: str, emoji: str | None, **kwargs: Any) -> bool:
+        return await self._worker().set_reaction(chat_id, message_id, emoji, **kwargs)
+
+    async def send_progress(self, chat_id: str, text: str, **kwargs: Any) -> str | None:
+        return await self._worker().send_progress(chat_id, text, **kwargs)
+
+    async def edit_progress(self, chat_id: str, message_id: str, text: str, **kwargs: Any) -> bool:
+        return await self._worker().edit_progress(chat_id, message_id, text, **kwargs)
+
+    async def delete_message(self, chat_id: str, message_id: str) -> bool:
+        return await self._worker().delete_message(chat_id, message_id)
+
+    async def send_approval(self, chat_id: str, approval: ApprovalRequest, **kwargs: Any) -> str | None:
+        return await self._worker().send_approval(chat_id, approval, **kwargs)
+
+    def status(self) -> ChannelStatus:
+        workers = {account_id: worker.status() for account_id, worker in self._workers.items()}
+        enabled = self._settings.telegram_enabled
+        connected_ids = [aid for aid, s in workers.items() if s.connected]
+        if not enabled:
+            detail = "Disabled"
+        elif connected_ids:
+            names = ", ".join(
+                f"{aid}:@{workers[aid].extra.get('bot_username') or '?'}"
+                for aid in connected_ids
+            )
+            detail = f"Polling {len(connected_ids)}/{len(workers)} bots ({names})"
+        else:
+            detail = next(
+                (s.detail for s in workers.values() if s.detail), "Waiting for Telegram"
+            )
+        return ChannelStatus(
+            channel=self.channel_type,
+            enabled=enabled,
+            connected=bool(connected_ids),
+            detail=detail,
+            extra={
+                "multi_bot": True,
+                "bots": {
+                    aid: {
+                        "connected": s.connected,
+                        "bot_id": s.extra.get("bot_id"),
+                        "bot_username": s.extra.get("bot_username"),
+                        "last_error": s.extra.get("last_error"),
+                    }
+                    for aid, s in workers.items()
+                },
             },
         )

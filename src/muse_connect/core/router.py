@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
+import logging
+import random
 import re
 from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable
@@ -10,12 +14,16 @@ from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
 from secrets import token_hex
-from time import monotonic
+from time import monotonic, time as _epoch
 from typing import TYPE_CHECKING, Any
 from weakref import WeakValueDictionary
 
 from muse_connect import __version__
-from muse_connect.channels.base import ChannelAdapter, ChannelRegistry
+from muse_connect.channels.base import (
+    ChannelAdapter,
+    ChannelRegistry,
+    channel_account_context,
+)
 from muse_connect.config import Settings
 from muse_connect.core.diagnostics import failure_fields
 from muse_connect.core.formatter import (
@@ -23,6 +31,7 @@ from muse_connect.core.formatter import (
     split_telegram_markdown,
     telegram_approval_text,
 )
+from muse_connect.core.push_errors import classify_push_error
 from muse_connect.core.push import (
     PushConfigManager,
     make_route_id,
@@ -72,6 +81,9 @@ from muse_connect.proxy import (
 )
 from muse_connect.store import StateStore
 
+_LOG = logging.getLogger(__name__)
+_OUTBOX_MAX_ATTEMPTS = 48
+
 if TYPE_CHECKING:
     from muse_connect.core.settings_manager import RuntimeSettingsManager
     from muse_connect.media.stt import STTClient
@@ -87,9 +99,14 @@ _ADMIN_COMMANDS = _PRIVATE_ADMIN_COMMANDS | {
     "/yolo",
     "/recall",
     "/kick",
+    "/quota", "/best", "/pushmode",
+    "/note", "/conclude", "/context", "/role", "/search",
+    "/export", "/backup", "/confirm", "/undo",
 }
 _ADMIN_GROUP_COMMANDS = {"/push", "/recall", "/kick"}
-_KNOWN_COMMANDS = _ADMIN_COMMANDS | {"/help", "/start", "/info", "/new", "/pick", "/voice"}
+# Retired 2026-12-20: cross-account dispatch removed; use group chat instead.
+_RETIRED_COMMANDS = {"/all", "/lead"}
+_KNOWN_COMMANDS = _ADMIN_COMMANDS | _RETIRED_COMMANDS | {"/help", "/start", "/info", "/new", "/pick", "/voice"}
 _GROUP_CONTEXT_CHANNELS = {ChannelType.QQ, ChannelType.QQ_BOT}
 _GROUP_CONTEXT_MAX_CHATS = 200
 _MENTION_TOKEN = re.compile(r"^<@!?([^<>\s]+)>$")
@@ -218,9 +235,16 @@ class MessageRouter:
         self.push_manager = push_manager or PushConfigManager(settings)
         self.settings_manager = settings_manager
         self.config_store = store
+        # Push config lives in this account's own store (per-account switch);
+        # config_store stays the primary store for global settings (proxy).
+        self.push_store = store
         self.group_inbound: Callable[[InboundMessage], Awaitable[bool]] | None = None
+        self.quota_view = None     # C: /quota /best
+        self.shared_db_path = None # D/E: notebook/search/backup
+        self.push_mode = "both"    # C: all|summary|both
         self.im_dispatch: Callable[[InboundMessage | ReactionEvent], Awaitable[bool]] | None = None
         self.owns_channel: Callable[[ChannelType], bool] = lambda _: True
+        self.account_id: str = "default"  # Muse account this router serves
         self.save_yolo: Callable[[bool], Awaitable[None]] | None = None
         self.wake_watcher = wake_watcher
         self.started_at = started_at if started_at is not None else utc_now()
@@ -238,9 +262,16 @@ class MessageRouter:
         self._notified_approvals: dict[str, None] = {}
         self._yolo_retries: dict[str, tuple[int, float]] = {}
         self.approval_monitor: ApprovalMonitor | None = None
+        self._pick_seq = 0
         self._pick_tokens: dict[str, tuple[str, str, str, str, str | None]] = {}
+        self._pick_created: dict[str, float] = {}
         self._chat_choices: dict[str, tuple[str | None, list[str]]] = {}
+        self._pick_loaded = False
+        self._pick_lock = asyncio.Lock()
         self._group_context: OrderedDict[str, deque[tuple[str, str]]] = OrderedDict()
+        self._outbox_task: asyncio.Task[None] | None = None
+        self._outbox_pruned_at: float = 0.0
+        self._outbox_wake: asyncio.Event | None = None
 
     def _allowlists(self, channel: ChannelType) -> tuple[set[str], set[str], set[str]]:
         if channel not in IM_CHANNELS:
@@ -255,9 +286,19 @@ class MessageRouter:
     def _is_admin(self, channel: ChannelType, user_id: str) -> bool:
         return user_id in self._allowlists(channel)[0]
 
+    @staticmethod
+    def _account_scoped_key(key: str, account_id: str | None) -> str:
+        # Same user talking to different account bots must not share a
+        # session (or pick-token ownership). Every conversation/target key
+        # must go through here so inbound and push keys cannot drift apart.
+        if account_id and account_id != "default":
+            return f"{key}:acct:{account_id}"
+        return key
+
     def _conversation_key(self, message: InboundMessage) -> str:
         thread_id = message.thread_id if message.scope == ChatScope.GROUP else None
-        return make_route_id(message.channel, message.scope, message.chat_id, thread_id)
+        key = make_route_id(message.channel, message.scope, message.chat_id, thread_id)
+        return self._account_scoped_key(key, message.account_id)
 
     def _conversation_lock(self, key: str) -> asyncio.Lock:
         lock = self._conversation_locks.get(key)
@@ -351,6 +392,13 @@ class MessageRouter:
         return "\n".join(f"{sender}: {content}" for sender, content in buf)
 
     async def handle_inbound(self, message: InboundMessage) -> None:
+        token = channel_account_context.set(message.account_id or self.account_id)
+        try:
+            await self._handle_inbound(message)
+        finally:
+            channel_account_context.reset(token)
+
+    async def _handle_inbound(self, message: InboundMessage) -> None:
         admins, users, groups = self._allowlists(message.channel)
         is_admin = message.user_id in admins
         is_group = message.scope == ChatScope.GROUP
@@ -385,6 +433,7 @@ class MessageRouter:
             else message.user_id in users
         )
         key = self._conversation_key(message)
+        await self._ensure_pick_loaded()
         adapter = self.channels.get(message.channel)
         # Group bindings can accept a prefix or all messages, even without an @mention.
         if adapter and (text or message.attachments) and self.group_inbound:
@@ -453,6 +502,18 @@ class MessageRouter:
         argument: str,
     ) -> bool:
         is_group = message.scope == ChatScope.GROUP
+        if command in _RETIRED_COMMANDS:
+            if not is_admin:
+                await self._say(adapter, message, "此命令仅供管理员使用。")
+            elif is_group and message.channel == ChannelType.TELEGRAM \
+                    and not message.mentioned_bot:
+                pass  # avoid all 7 bots replying in a group
+            else:
+                await self._say(
+                    adapter, message,
+                    "该命令已停用。需要多个 Muse 共同讨论时，"
+                    "请直接创建群聊并在群内发送消息。")
+            return False
         if command in _ADMIN_COMMANDS and (
             not is_admin or (is_group and command in _PRIVATE_ADMIN_COMMANDS)
         ):
@@ -493,6 +554,10 @@ class MessageRouter:
         if command == "/yolo":
             response, ok = await self._yolo_command(argument, message.channel)
             return await self._say(adapter, message, response) and ok
+        if command in ("/quota", "/best", "/pushmode",
+                       "/note", "/conclude", "/context", "/role",
+                       "/search", "/export", "/backup", "/confirm", "/undo"):
+            return await self._extras_command(adapter, message, command, argument)
         if command == "/sync":
             if message.channel != ChannelType.TELEGRAM:
                 await self._say(adapter, message, "请在 Telegram 使用 /sync 同步命令菜单。")
@@ -578,9 +643,12 @@ class MessageRouter:
                 await self.store.upsert_binding(binding)
 
             if command == "/pick":
+                await self._ensure_pick_loaded()
                 picked, base_text, is_token, asked_in = self._resolve_pick(
                     key, argument, alias_key=self._pick_alias_key(message)
                 )
+                if picked is not None:
+                    await self._persist_pick_state()
                 if picked is not None and asked_in != binding.muse_session_id:
                     if is_admin and not is_group:
                         # Answer the session that asked (a push comes from the main chat),
@@ -786,6 +854,105 @@ class MessageRouter:
                 ok = False
         return await self._say(adapter, message, response, buttons=buttons) and ok
 
+    async def _extras_command(self, adapter, message, command, argument) -> bool:
+        """C/D/E commands. Admin-only via _ADMIN_COMMANDS."""
+        from muse_connect.core.extras import Notebook, SearchIndex
+        db = self.shared_db_path or self.store.db_path
+        arg = argument.strip()
+        try:
+            if command == "/pushmode":
+                if arg in ("all", "summary", "both"):
+                    self.push_mode = arg
+                    return await self._say(adapter, message,
+                        f"回推模式：{arg}（all=各账号分别发，summary=只汇总，both=都发）")
+                return await self._say(adapter, message,
+                    f"当前回推模式：{self.push_mode}。用法：/pushmode all|summary|both")
+            if command in ("/quota", "/best"):
+                if self.quota_view is None:
+                    return await self._say(adapter, message, "额度数据不可用。") and False
+                view = await self.quota_view()
+                if command == "/best" and arg:
+                    best = view.get("best_quota_account")
+                    if not best:
+                        return await self._say(adapter, message, "没有可用账号。") and False
+                    return await self._say(adapter, message,
+                        f"最优账号：{best['account_id']}（剩余 "
+                        f"{best.get('quota_remaining_percent')}%)。直接给它发消息即可。")
+                lines = ["额度排名（剩余降序）："]
+                for row in view.get("quota_ranking", []):
+                    rem = row.get("quota_remaining_percent")
+                    lines.append(f"- {row['account_id']}: "
+                                 f"{'未知' if rem is None else f'{rem:.0f}%'}"
+                                 f"{' 已过期' if row.get('expired') else ''}")
+                best = view.get("best_quota_account")
+                if best:
+                    lines.append(f"最优：{best['account_id']}")
+                return await self._say(adapter, message, "\n".join(lines))
+            notebook = Notebook(db)
+            if command == "/note":
+                if not arg:
+                    items = notebook.list("note")
+                    text = "\n".join(f"{i['id']} {i['title']}: {i['body']}"
+                                     for i in items) or "暂无笔记。用 /note <内容> 新增。"
+                    return await self._say(adapter, message, text)
+                item_id = notebook.add("note", arg[:40], arg, self.account_id)
+                SearchIndex(db).index(arg[:40], arg, "note", item_id)
+                return await self._say(adapter, message, f"已记笔记 {item_id}")
+            if command == "/conclude":
+                if not arg:
+                    items = notebook.list("conclusion")
+                    text = "\n".join(f"{i['id']} {i['body']}" for i in items) or "暂无结论。"
+                    return await self._say(adapter, message, text)
+                item_id = notebook.add("conclusion", arg[:40], arg, self.account_id)
+                SearchIndex(db).index(arg[:40], arg, "conclusion", item_id)
+                return await self._say(adapter, message, f"已沉淀结论 {item_id}")
+            if command == "/context":
+                if arg:
+                    item_id = notebook.add("context", arg[:40], arg, self.account_id)
+                    return await self._say(adapter, message, f"已加共享上下文 {item_id}")
+                return await self._say(adapter, message,
+                    notebook.context_for(self.account_id) or "暂无共享上下文。")
+            if command == "/role":
+                parts = arg.split(maxsplit=1)
+                if len(parts) < 2:
+                    return await self._say(adapter, message,
+                        "用法：/role <account_id> <角色>") and False
+                notebook.set_role(parts[0], parts[1])
+                return await self._say(adapter, message,
+                    f"已设 {parts[0]} 角色：{parts[1]}")
+            if command == "/confirm":
+                ok = notebook.confirm(arg)
+                return await self._say(adapter, message,
+                    "已确认执行。" if ok else "确认无效或已过期。") and ok
+            if command == "/undo":
+                ok = notebook.undo(arg)
+                return await self._say(adapter, message,
+                    "已撤销恢复。" if ok else "撤销失败。") and ok
+            if command == "/search":
+                hits = SearchIndex(db).search(arg)
+                text = "\n".join(f"[{h['kind']}] {h['title']}: {h['body'][:120]}"
+                                 for h in hits) or "没搜到。"
+                return await self._say(adapter, message, text)
+            if command == "/export":
+                fmt = arg if arg in ("md", "json", "csv") else "md"
+                return await self._say(adapter, message,
+                    SearchIndex(db).export(fmt)[:3500] or "暂无可导出内容。")
+            if command == "/backup":
+                from cryptography.fernet import Fernet
+                from muse_connect.core.extras import encrypted_backup
+                key_path = db.parent / "backup.key"
+                if not key_path.exists():
+                    key_path.write_bytes(Fernet.generate_key())
+                    key_path.chmod(0o600)
+                out = db.parent / "backup-encrypted.bin"
+                info = encrypted_backup(db, out, key_path.read_bytes())
+                return await self._say(adapter, message,
+                    f"加密备份完成：{info['bytes']} 字节，sha256 {info['sha256'][:16]}…")
+        except Exception as exc:
+            return await self._say(adapter, message,
+                f"执行失败（{type(exc).__name__}），已记录。") and False
+        return False
+
     async def _push_command(
         self, adapter: ChannelAdapter, message: InboundMessage, route_id: str, argument: str
     ) -> bool:
@@ -840,16 +1007,17 @@ class MessageRouter:
                     summary += "\n失败原因：" + "；".join(errors[:2])
                 return await self._say(adapter, message, summary) and result["ok"]
             if subcommand in ("on", "off") and not value:
-                config = await manager.update(self.config_store, {"enabled": subcommand == "on"})
-                response = f"Muse 主动推送已{'开启' if config.enabled else '关闭'}。"
+                config = await manager.update(self.push_store, {"enabled": subcommand == "on"})
+                response = f"本账号主动推送已{'开启' if config.enabled else '关闭'}（不影响其他账号）。"
             elif subcommand == "here":
                 route, created = await manager.add_route(
-                    self.config_store,
+                    self.push_store,
                     PushRoute(
                         route_id=route_id,
                         channel=message.channel,
                         scope=message.scope,
                         chat_id=message.chat_id,
+                        account_id=message.account_id,
                         thread_id=parse_thread_id_from_conversation_key(route_id),
                         label=value,
                     ),
@@ -857,12 +1025,12 @@ class MessageRouter:
                 label = f"：{route.label}" if route.label else ""
                 response = f"{'已订阅' if created else '已更新'}当前聊天{label}。"
             elif subcommand == "unbind" and not value:
-                if not await manager.remove_route(self.config_store, route_id):
+                if not await manager.remove_route(self.push_store, route_id):
                     return await self._say(adapter, message, "当前聊天未订阅。")
                 response = "已取消当前聊天的订阅。"
             elif subcommand == "mode" and value.lower() in ("all", "proactive"):
                 mode = "all_unhandled" if value.lower() == "all" else "proactive_only"
-                await manager.update(self.config_store, {"forward_mode": mode})
+                await manager.update(self.push_store, {"forward_mode": mode})
                 response = f"转发模式已切换为 {mode}。"
             else:
                 await self._say(adapter, message, f"用法：/push status\n{_PUSH_USAGE}")
@@ -1548,6 +1716,7 @@ class MessageRouter:
             last_answer.text = (
                 "Muse 回复超时，请稍后查看会话。" if reply.timed_out else "Muse 暂未返回内容。"
             )
+        await self._ensure_pick_loaded()
         for item in messages:
             item_text = self._append_credential_notice(
                 item.text,
@@ -1561,6 +1730,8 @@ class MessageRouter:
                 None if item.is_commentary else item.choices,
                 session_id=binding.muse_session_id,
             )
+            if choice_buttons:
+                await self._persist_pick_state()
             try:
                 if not await self._say(
                     adapter,
@@ -1659,14 +1830,89 @@ class MessageRouter:
                     base_text,
                     session_id,
                 )
+                self._pick_created[token] = _epoch()
                 if len(self._pick_tokens) > _APPROVAL_CARD_LIMIT * 2:
-                    self._pick_tokens.pop(next(iter(self._pick_tokens)))
+                    evicted = next(iter(self._pick_tokens))
+                    self._pick_tokens.pop(evicted)
+                    self._pick_created.pop(evicted, None)
                 buttons.append([{"text": option, "callback_data": f"pick:{token}"}])
             return base_text, buttons
 
         numbered = "\n".join(f"{idx}. {option}" for idx, option in enumerate(options, 1))
         suffix = f"可选项（直接回复选项文字，或发送 /pick 序号）：\n{numbered}"
         return f"{base_text}\n\n{suffix}", None
+
+
+    _PICK_STATE_KEY = "pick_state_v1"
+    _PICK_TTL_SECONDS = 7 * 24 * 3600
+
+    async def _ensure_pick_loaded(self) -> None:
+        """Restore pick tokens persisted before a restart (singleflight)."""
+        if getattr(self, "_pick_loaded", True):
+            return
+        async with self._pick_lock:
+            if self._pick_loaded:
+                return
+            self._pick_loaded = True
+            try:
+                raw = await self.store.get_kv(self._PICK_STATE_KEY)
+            except Exception:
+                logger.warning("pick state load failed account=%s", self.account_id)
+                return
+            if not raw:
+                return
+            try:
+                data = json.loads(raw)
+            except ValueError:
+                logger.warning("pick state corrupt account=%s", self.account_id)
+                return
+            cutoff = _epoch() - self._PICK_TTL_SECONDS
+            for token, entry in (data.get("tokens") or {}).items():
+                if token in self._pick_tokens:
+                    continue  # in-memory (newer) wins; never overwrite
+                try:
+                    if len(entry) == 6:
+                        owner, batch, option, base, sess, created = entry
+                    else:  # pre-0.11.8 persisted format (no session)
+                        owner, batch, option, base, created = entry
+                        sess = None
+                except (TypeError, ValueError):
+                    continue
+                if float(created) < cutoff:
+                    continue
+                self._pick_tokens[token] = (owner, batch, option, base, sess)
+                self._pick_created[token] = float(created)
+            for conv, saved in (data.get("choices") or {}).items():
+                if isinstance(saved, list) and saved and isinstance(saved[0], list):
+                    self._chat_choices.setdefault(conv, (None, list(saved[0])))
+                elif isinstance(saved, list) and len(saved) == 2 and isinstance(saved[1], list):
+                    self._chat_choices.setdefault(conv, (saved[0], list(saved[1])))
+                elif isinstance(saved, list):
+                    self._chat_choices.setdefault(conv, (None, list(saved)))
+
+    async def _persist_pick_state(self) -> None:
+        """Commit pick state before buttons are sent / after consumption,
+        so a container restart cannot orphan live buttons."""
+        if not getattr(self, "_pick_loaded", False):
+            return
+        async with self._pick_lock:
+            cutoff = _epoch() - self._PICK_TTL_SECONDS
+            for token in [t for t, ts in self._pick_created.items() if ts < cutoff]:
+                self._pick_tokens.pop(token, None)
+                self._pick_created.pop(token, None)
+            payload = {
+                "tokens": {
+                    token: [*entry, self._pick_created.get(token, _epoch())]
+                    for token, entry in self._pick_tokens.items()
+                },
+                "choices": self._chat_choices,
+            }
+            try:
+                await self.store.set_kv(
+                    self._PICK_STATE_KEY, json.dumps(payload, ensure_ascii=False)
+                )
+            except Exception:
+                logger.warning("pick state persist failed account=%s", self.account_id)
 
     @staticmethod
     def _pick_alias_key(message: InboundMessage) -> str | None:
@@ -1689,6 +1935,7 @@ class MessageRouter:
                 return None, "", True, None
             for token in [k for k, v in self._pick_tokens.items() if v[1] == batch_id]:
                 self._pick_tokens.pop(token, None)
+                self._pick_created.pop(token, None)
             return option, base_text, True, session_id
         if raw.isascii() and raw.isdecimal():
             index = int(raw)
@@ -1798,6 +2045,7 @@ class MessageRouter:
                     attachments=(attachments or []) if index == 0 else [],
                     buttons=(buttons or []) if index == len(chunks) - 1 else [],
                     reply_to_message_id=reply_to,
+                    account_id=self.account_id,
                 )
             )
 
@@ -2060,6 +2308,13 @@ class MessageRouter:
         return "yes" if approve else "no"
 
     async def handle_reaction(self, reaction: ReactionEvent) -> None:
+        token = channel_account_context.set(reaction.account_id or self.account_id)
+        try:
+            await self._handle_reaction(reaction)
+        finally:
+            channel_account_context.reset(token)
+
+    async def _handle_reaction(self, reaction: ReactionEvent) -> None:
         adapter = self.channels.get(reaction.channel)
         if (
             not adapter
@@ -2167,20 +2422,32 @@ class MessageRouter:
         choices: list[MuseChoiceGroup] | None = None,
         session_id: str | None = None,
         manual: bool = False,
+        dedup_seed: str = "",
     ) -> dict[str, Any]:
+        self.start_outbox_worker()
         async def deliver(target: dict[str, Any]) -> PushDeliveryItem:
             error = None
+            # Initialise before try: the except branch enqueues delivery_text,
+            # and an adapter/format failure before assignment used to raise
+            # UnboundLocalError, masking the real error and losing the retry.
+            delivery_text = text
             try:
                 adapter = self._connected_adapter(target["channel"])
                 if adapter is None:
                     raise ValueError(f"{target['channel']} 频道未启用或未连接。")
                 target_thread = target["thread_id"] if target["scope"] == ChatScope.GROUP else None
-                target_key = make_route_id(
-                    target["channel"], target["scope"], target["chat_id"], target_thread
+                target_key = self._account_scoped_key(
+                    make_route_id(
+                        target["channel"], target["scope"], target["chat_id"], target_thread
+                    ),
+                    self.account_id,
                 )
+                await self._ensure_pick_loaded()
                 delivery_text, choice_buttons = self._format_choices_for_channel(
                     target["channel"], target_key, text, choices, session_id=session_id
                 )
+                if choice_buttons:
+                    await self._persist_pick_state()
                 await self._deliver(
                     adapter,
                     target["chat_id"],
@@ -2191,18 +2458,60 @@ class MessageRouter:
                     buttons=choice_buttons,
                 )
                 self._remember_choices(target_key, choices, session_id=session_id)
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
                 error = str(exc) or type(exc).__name__
+                if not manual:
+                    # Node jitter etc.: persist for automatic resend instead
+                    # of dropping. Partial delivery = text already sent, so
+                    # queue only the failed attachments to avoid duplicates.
+                    partial = type(exc).__name__ == "_PartialDeliveryError"
+                    retry_attachments = attachments
+                    if partial:
+                        failed = getattr(exc, "failed_attachments", None)
+                        if failed:
+                            retry_attachments = list(failed)
+                    queued = await self._outbox_enqueue(
+                        target,
+                        "" if partial else delivery_text,
+                        retry_attachments,
+                        dedup_seed=dedup_seed,
+                    )
+                    if not queued:
+                        error = f"{error}（补发入队失败，消息可能丢失）"
+                        _LOG.error(
+                            "push.enqueue_failed account=%s chat=%s err=%s",
+                            self.account_id, target.get("chat_id"), type(exc).__name__,
+                        )
             return PushDeliveryItem(**target, ok=error is None, error=error)
 
         eligible = [
             target
             for target in targets
-            if manual or self.owns_channel(target["channel"])
+            if (manual or self.owns_channel(target["channel"]))
+            and target.get("account_id") in (None, self.account_id)
         ]
-        deliveries: list[PushDeliveryItem] = list(
-            await asyncio.gather(*(deliver(target) for target in eligible))
+        # return_exceptions: one target's unexpected failure must not abort
+        # the batch or hide other targets' results (duplicates on retry).
+        raw_results = await asyncio.gather(
+            *(deliver(target) for target in eligible), return_exceptions=True
         )
+        deliveries: list[PushDeliveryItem] = []
+        for target, outcome in zip(eligible, raw_results):
+            if isinstance(outcome, BaseException):
+                if isinstance(outcome, asyncio.CancelledError):
+                    raise outcome
+                _LOG.exception(
+                    "push.deliver_unexpected account=%s chat=%s",
+                    self.account_id, target.get("chat_id"),
+                )
+                deliveries.append(PushDeliveryItem(
+                    **target, ok=False,
+                    error=str(outcome) or type(outcome).__name__,
+                ))
+            else:
+                deliveries.append(outcome)
         sent = sum(item.ok for item in deliveries)
         failed = len(deliveries) - sent
         return {
@@ -2286,12 +2595,15 @@ class MessageRouter:
         lock = self._conversation_locks.get(binding.conversation_key)
         if not adapter or (lock and lock.locked()):
             return False
+        await self._ensure_pick_loaded()
         base_text = self._append_credential_notice(
             message.text, message.credential_cards, session_id=message.session_id
         )
         text, buttons = self._format_choices_for_channel(
             channel, binding.conversation_key, base_text, message.choices, session_id=binding.muse_session_id
         )
+        if buttons:
+            await self._persist_pick_state()
         try:
             await self._deliver(
                 adapter,
@@ -2317,52 +2629,498 @@ class MessageRouter:
         )
         return True
 
-    async def handle_proactive_message(self, message: MuseMessage) -> None:
-        if not self.push_manager.config.enabled:
-            return
-        bindings = await self.store.list_bindings()
-        config = self.push_manager.config
-        if not config.enabled:
-            return
-        targets = self.push_manager.resolve_targets(self.channels, known_bindings=bindings)
-        if not any(self.owns_channel(c) for c in IM_CHANNELS):
-            return
-        text = self._append_credential_notice(
-            message.text, message.credential_cards, session_id=message.session_id
-        )
-        if config.include_source_prefix and text:
-            text = f"{_PUSH_PREFIX}\n{text}"
-        result = await self._deliver_push(
-            targets, text, message.attachments, choices=message.choices, session_id=message.session_id
-        )
-        await self._record_push("Muse 主动消息", result, message=message)
 
-    async def handle_bound_session_message(self, binding: SessionBinding, message: MuseMessage) -> None:
-        config = self.push_manager.config
-        if (
-            not config.enabled
-            or not self.owns_channel(binding.channel)
-            or binding.channel.value not in config.channels
-            or self._connected_adapter(binding.channel) is None
-        ):
+    # ---- push outbox: enqueue-first persistent delivery queue ----
+    def _outbox_media_dir(self) -> Path:
+        # Under data_dir (persistent volume), outside media_dir so the 72h
+        # media retention cleanup can never delete queued attachments.
+        return self.settings.data_dir / "push_outbox_media" / self.account_id
+
+    async def _persist_attachments(
+        self, attachments: list[Attachment] | None
+    ) -> list[dict[str, Any]]:
+        """Copy attachments into content-addressed persistent storage.
+
+        Returns payload dicts carrying persisted_rel + sha256. URL-only
+        attachments keep their URL; missing sources are kept as specs so
+        delivery can report the loss instead of silently dropping.
+        """
+        out: list[dict[str, Any]] = []
+        for att in attachments or []:
+            item = att.model_dump(mode="json", exclude={"data_b64"})
+            try:
+                persisted = await asyncio.to_thread(self._persist_one, att)
+            except Exception:
+                _LOG.exception(
+                    "push.persist_attachment_failed account=%s file=%s",
+                    self.account_id, att.filename)
+                persisted = None
+            if persisted:
+                item.update(persisted)
+                item["local_path"] = str(self.settings.data_dir / persisted["persisted_rel"])
+            out.append(item)
+        return out
+
+    def _persist_one(self, att: Attachment) -> dict[str, Any] | None:
+        import base64 as _b64
+        import os as _os
+        import shutil as _shutil
+
+        data: bytes | None = None
+        src: Path | None = None
+        if att.local_path and Path(att.local_path).is_file():
+            src = Path(att.local_path)
+        elif att.data_b64:
+            try:
+                data = _b64.b64decode(att.data_b64)
+            except Exception:
+                return None
+        else:
+            return None
+        suffix = Path(att.filename or "").suffix.lower()
+        if not re.fullmatch(r"\.[a-z0-9]{1,12}", suffix or ""):
+            suffix = src.suffix.lower() if src else ""
+            if not re.fullmatch(r"\.[a-z0-9]{1,12}", suffix or ""):
+                suffix = ""
+        media_dir = self._outbox_media_dir()
+        media_dir.mkdir(parents=True, exist_ok=True)
+        tmp = media_dir / f".tmp-{hashlib.sha256(_os.urandom(16)).hexdigest()[:16]}"
+        digest = hashlib.sha256()
+        size = 0
+        try:
+            with tmp.open("wb") as fh:
+                if data is not None:
+                    fh.write(data)
+                    digest.update(data)
+                    size = len(data)
+                else:
+                    assert src is not None
+                    with src.open("rb") as inp:
+                        while chunk := inp.read(1024 * 1024):
+                            fh.write(chunk)
+                            digest.update(chunk)
+                            size += len(chunk)
+                fh.flush()
+                _os.fsync(fh.fileno())
+            sha = digest.hexdigest()
+            dest = media_dir / f"{sha}{suffix}"
+            if dest.is_file() and dest.stat().st_size == size:
+                tmp.unlink(missing_ok=True)
+            else:
+                _shutil.move(str(tmp), str(dest))
+            rel = dest.relative_to(self.settings.data_dir).as_posix()
+            return {"persisted_rel": rel, "sha256": sha, "size_bytes": size}
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    def _load_payload_attachments(
+        self, payload: dict[str, Any]
+    ) -> tuple[list[Attachment], int]:
+        usable: list[Attachment] = []
+        lost = 0
+        for raw in payload.get("attachments") or []:
+            if not isinstance(raw, dict):
+                lost += 1
+                continue
+            item = {k: v for k, v in raw.items()
+                    if k not in ("persisted_rel", "sha256")}
+            att = Attachment(**item)
+            rel = raw.get("persisted_rel")
+            if rel:
+                path = self.settings.data_dir / str(rel)
+                # Refuse paths escaping the data volume.
+                try:
+                    path.resolve().relative_to(self.settings.data_dir.resolve())
+                except ValueError:
+                    lost += 1
+                    continue
+                if path.is_file():
+                    att.local_path = str(path)
+                    usable.append(att)
+                    continue
+                lost += 1
+                continue
+            if (att.local_path and Path(att.local_path).is_file()) or (
+                att.url and not att.url.startswith("/")
+            ):
+                usable.append(att)
+            else:
+                lost += 1
+        return usable, lost
+
+    async def _gc_outbox_media(self) -> int:
+        """Delete persisted blobs no unfinished row references (1h grace)."""
+        media_dir = self._outbox_media_dir()
+        if not media_dir.is_dir():
+            return 0
+        keep = await self.store.outbox_protected_media()
+        import time as _time
+        cutoff = _time.time() - 3600
+        removed = 0
+        for path in media_dir.iterdir():
+            try:
+                if not path.is_file() or path.name in keep:
+                    continue
+                if path.stat().st_mtime >= cutoff:
+                    continue
+                path.unlink()
+                removed += 1
+            except OSError:
+                continue
+        return removed
+
+    def _dedup_key(self, target: dict[str, Any], text: str, seed: str) -> str:
+        key_src = "|".join([
+            self.account_id, seed,
+            str(target["channel"].value if hasattr(target["channel"], "value") else target["channel"]),
+            str(target["scope"].value if hasattr(target["scope"], "value") else target["scope"]),
+            str(target["chat_id"]), str(target.get("thread_id") or ""),
+            hashlib.sha256(text.encode()).hexdigest()[:16],
+        ])
+        return hashlib.sha256(key_src.encode()).hexdigest()
+
+    async def _prepare_push_rows(
+        self, targets: list[dict[str, Any]], text: str,
+        attachments: list[Attachment] | None,
+        *, choices: list[MuseChoiceGroup] | None = None, dedup_seed: str = "",
+        session_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Build outbox rows (attachments persisted) without sending."""
+        eligible = [
+            t for t in targets
+            if self.owns_channel(t["channel"])
+            and t.get("account_id") in (None, self.account_id)
+        ]
+        att_payload = await self._persist_attachments(attachments)
+        rows: list[dict[str, Any]] = []
+        for target in eligible:
+            target_thread = target["thread_id"] if target["scope"] == ChatScope.GROUP else None
+            target_key = self._account_scoped_key(
+                make_route_id(
+                    target["channel"], target["scope"], target["chat_id"], target_thread),
+                self.account_id)
+            delivery_text, buttons = self._format_choices_for_channel(
+                target["channel"], target_key, text, choices, session_id=session_id)
+            payload: dict[str, Any] = {
+                "text": delivery_text, "attachments": att_payload,
+                "buttons": buttons,
+            }
+            if buttons:
+                # Persist pick-token mapping so choices survive restarts;
+                # delivery re-registers it before sending.
+                tokens = [
+                    str(b.get("callback_data", "")).removeprefix("pick:")
+                    for row_ in buttons for b in row_
+                    if str(b.get("callback_data", "")).startswith("pick:")
+                ]
+                options = (self._chat_choices.get(target_key) or (None, []))[1]
+                payload["pick"] = {
+                    "conversation_key": target_key, "tokens": tokens,
+                    "options": options, "base_text": delivery_text,
+                }
+            seed = dedup_seed or hashlib.sha256(
+                (delivery_text + json.dumps(att_payload, sort_keys=True)).encode()
+            ).hexdigest()
+            rows.append(dict(
+                dedup_key=self._dedup_key(target, delivery_text, seed),
+                account_id=self.account_id,
+                channel=str(target["channel"].value if hasattr(target["channel"], "value") else target["channel"]),
+                scope=str(target["scope"].value if hasattr(target["scope"], "value") else target["scope"]),
+                chat_id=str(target["chat_id"]),
+                thread_id=str(target.get("thread_id") or ""),
+                payload=payload,
+            ))
+        return rows
+
+    async def _outbox_enqueue(self, target: dict[str, Any], text: str,
+                              attachments: list[Attachment] | None,
+                              *, dedup_seed: str = "") -> bool:
+        """Queue a delivery (legacy failure path). True if queued/duplicate."""
+        try:
+            rows = await self._prepare_push_rows(
+                [target], text, attachments, dedup_seed=dedup_seed)
+            if not rows:
+                return False
+            row = rows[0]
+            added = await self.store.outbox_enqueue(
+                dedup_key=row["dedup_key"], account_id=row["account_id"],
+                channel=row["channel"], scope=row["scope"], chat_id=row["chat_id"],
+                thread_id=row["thread_id"], payload=row["payload"])
+            _LOG.warning("push.enqueue account=%s added=%s chat=%s",
+                         self.account_id, added, target["chat_id"])
+        except Exception:
+            _LOG.exception("push.enqueue failed account=%s", self.account_id)
+            self.start_outbox_worker()
+            return False
+        self.wake_outbox_worker()
+        return True
+
+    def start_outbox_worker(self) -> None:
+        if self._outbox_task is None or self._outbox_task.done():
+            try:
+                self._outbox_task = asyncio.create_task(
+                    self._outbox_loop(), name=f"outbox-{self.account_id}")
+            except RuntimeError:
+                pass
+
+    def wake_outbox_worker(self) -> None:
+        self.start_outbox_worker()
+        if self._outbox_wake is not None:
+            self._outbox_wake.set()
+
+    async def _outbox_loop(self) -> None:
+        if self._outbox_wake is None:
+            self._outbox_wake = asyncio.Event()
+        while True:
+            try:
+                if monotonic() - self._outbox_pruned_at >= 3600:
+                    self._outbox_pruned_at = monotonic()
+                    pruned = await self.store.outbox_prune()
+                    gc = await self._gc_outbox_media()
+                    if pruned or gc:
+                        _LOG.info(
+                            "push.outbox_pruned account=%s rows=%d blobs=%d",
+                            self.account_id, pruned, gc)
+                rows = await self.store.outbox_due(account_id=self.account_id)
+                for row in rows:
+                    token = channel_account_context.set(self.account_id)
+                    try:
+                        await self._outbox_deliver(row)
+                    finally:
+                        channel_account_context.reset(token)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                _LOG.exception("outbox loop error account=%s", self.account_id)
+            self._outbox_wake.clear()
+            with suppress(TimeoutError):
+                async with asyncio.timeout(5.0):
+                    await self._outbox_wake.wait()
+
+    async def _outbox_deliver(self, row: dict[str, Any]) -> None:
+        if row.get("account_id") not in (None, self.account_id):
+            _LOG.error(
+                "push.outbox_account_mismatch row=%s row_account=%s router_account=%s",
+                row.get("id"), row.get("account_id"), self.account_id)
+            await self.store.outbox_mark_retry(
+                row["id"], attempts=int(row["attempts"]) + 1, delay=0,
+                error="account mismatch: refused cross-account delivery",
+                state="dead", error_class="account_mismatch")
             return
-        target = dict(
-            channel=binding.channel,
-            scope=binding.scope,
-            chat_id=binding.chat_id,
-            thread_id=parse_thread_id_from_conversation_key(binding.conversation_key),
-            label=binding.muse_session_title,
-            source="binding",
-        )
-        text = self._append_credential_notice(
-            message.text, message.credential_cards, session_id=message.session_id
-        )
-        if config.include_source_prefix and text:
-            text = f"[Muse 子对话推送 · {_literal_label(binding.muse_session_title)}]\n{text}"
-        result = await self._deliver_push(
-            [target], text, message.attachments, choices=message.choices, session_id=message.session_id
-        )
-        await self._record_push("Muse 子对话主动消息", result, message=message, binding=binding)
+        lease = hashlib.sha256(
+            f"{row['id']}:{monotonic()}:{id(self)}".encode()).hexdigest()[:24]
+        if not await self.store.outbox_claim(row["id"], lease_token=lease):
+            return  # another worker won, or lease still held
+        payload = json.loads(row["payload_json"])
+        if not self.push_manager.config.enabled:
+            # User rule: push off = discard, including queued rows.
+            await self.store.outbox_mark_retry(
+                row["id"], attempts=int(row["attempts"]), delay=0,
+                error="push disabled", state="dead", error_class="disabled",
+                lease_token=lease)
+            _LOG.warning("push.discarded_disabled account=%s id=%s",
+                         self.account_id, row["id"])
+            return
+        usable, lost = self._load_payload_attachments(payload)
+        text = payload.get("text") or ""
+        if lost:
+            note = f"（{lost} 个附件文件已过期，请在 Muse 中查看原文件）"
+            text = f"{text}\n{note}".strip()
+        buttons = payload.get("buttons")
+        pick = payload.get("pick") or {}
+        if pick.get("tokens") and pick.get("options"):
+            conv = pick.get("conversation_key") or ""
+            await self._ensure_pick_loaded()
+            self._chat_choices.setdefault(conv, (None, list(pick["options"])))
+            for tok, option in zip(pick["tokens"], pick["options"]):
+                if tok not in self._pick_tokens:
+                    self._pick_tokens[tok] = (
+                        conv, "outbox", option, pick.get("base_text") or text, None)
+                    self._pick_created.setdefault(tok, _epoch())
+        attempts = int(row["attempts"]) + 1
+        try:
+            if row["channel"] == "none":
+                raise ValueError("chat not found: no push target configured")
+            channel = ChannelType(row["channel"])
+            adapter = self._connected_adapter(channel)
+            if adapter is None:
+                raise ValueError(f"{channel} 频道未启用或未连接。")
+            if not self.owns_channel(channel):
+                raise ValueError(f"{channel} 不归本账号投递。")
+            await self._deliver(
+                adapter, row["chat_id"], text, usable or None,
+                scope=ChatScope(row["scope"]),
+                thread_id=row["thread_id"] or None,
+                buttons=buttons,
+            )
+        except Exception as exc:
+            cls = classify_push_error(exc)
+            if type(exc).__name__ == "_PartialDeliveryError":
+                payload["text"] = ""
+                payload["buttons"] = None
+                payload.pop("pick", None)
+                failed = getattr(exc, "failed_attachments", None)
+                if failed:
+                    # Keep persisted refs for the failed subset only.
+                    failed_names = {(a.filename, a.size_bytes) for a in failed}
+                    kept = [a for a in payload.get("attachments") or []
+                            if (a.get("filename"), a.get("size_bytes")) in failed_names]
+                    payload["attachments"] = kept or [
+                        a.model_dump(mode="json", exclude={"data_b64"})
+                        for a in failed]
+                await self.store.outbox_update_payload(row["id"], payload)
+            if cls.kind == "blocked":
+                state, delay = "blocked", 0.0
+            elif cls.kind == "permanent":
+                state, delay = "dead", 0.0
+            elif cls.kind == "not_connected":
+                # Channel down is not the message's fault: wait, don't burn
+                # the attempt budget.
+                state, delay = "pending", 30.0
+                attempts = int(row["attempts"])
+            else:
+                state = "dead" if attempts >= _OUTBOX_MAX_ATTEMPTS else "pending"
+                delay = min(1800.0, 5.0 * 2 ** min(attempts - 1, 10))
+                delay *= random.uniform(0.8, 1.0)
+                delay = max(delay, cls.retry_after)
+            await self.store.outbox_mark_retry(
+                row["id"], attempts=attempts, delay=delay,
+                error=f"{type(exc).__name__}: {exc}", state=state,
+                error_class=cls.label or cls.kind, lease_token=lease)
+            _LOG.warning(
+                "push.retry account=%s id=%s attempt=%s state=%s class=%s "
+                "delay=%.0f err=%s", self.account_id, row["id"], attempts,
+                state, cls.kind, delay, type(exc).__name__)
+            if state in ("blocked", "dead"):
+                await self.store.record_activity(
+                    level="error", kind="push",
+                    title="推送已阻塞，需人工处理" if state == "blocked"
+                    else "补发失败已放弃",
+                    detail=f"{cls.kind}: {type(exc).__name__}: {str(exc)[:160]}")
+        else:
+            await self.store.outbox_mark_sent(row["id"], lease_token=lease)
+            _LOG.info("push.resent account=%s id=%s attempts=%s",
+                      self.account_id, row["id"], attempts)
+
+
+    async def prepare_proactive_message(
+        self, message: MuseMessage
+    ) -> list[dict[str, Any]]:
+        """Enqueue-first: build outbox rows; watcher commits them atomically
+        with the handled mark and cursor. [] means discard."""
+        token = channel_account_context.set(self.account_id)
+        try:
+            config = self.push_manager.config
+            if not config.enabled:
+                _LOG.warning(
+                    "push.skipped_disabled account=%s seq=%s",
+                    self.account_id, message.seq)
+                return []
+            if not any(self.owns_channel(c) for c in IM_CHANNELS):
+                return []
+            bindings = await self.store.list_bindings()
+            # connected_only=False: a down channel must queue, not drop.
+            targets = self.push_manager.resolve_targets(
+                self.channels, known_bindings=bindings, connected_only=False)
+            text = self._append_credential_notice(
+                message.text, message.credential_cards, session_id=message.session_id
+            )
+            if config.include_source_prefix and text:
+                text = f"{_PUSH_PREFIX}\n{text}"
+            rows = await self._prepare_push_rows(
+                targets, text, message.attachments, choices=message.choices,
+                session_id=message.session_id,
+                dedup_seed=f"main:{message.session_id or ''}:{message.seq}:{message.message_id}")
+            if not rows:
+                # Should push but nowhere to send: park as blocked so it is
+                # visible in health instead of silently vanishing.
+                att_payload = await self._persist_attachments(message.attachments)
+                rows = [dict(
+                    dedup_key=self._dedup_key(
+                        {"channel": "none", "scope": "private", "chat_id": "",
+                         "thread_id": ""},
+                        text,
+                        f"main:{message.session_id or ''}:{message.seq}:{message.message_id}"),
+                    account_id=self.account_id, channel="none", scope="private",
+                    chat_id="", thread_id="", state="blocked",
+                    error_class="no_target",
+                    payload={"text": text, "attachments": att_payload,
+                             "buttons": None},
+                )]
+                _LOG.warning(
+                    "push.no_target_blocked account=%s seq=%s",
+                    self.account_id, message.seq)
+            return rows
+        finally:
+            channel_account_context.reset(token)
+
+    async def handle_proactive_message(self, message: MuseMessage) -> None:
+        """Legacy direct entry: prepare + enqueue + wake worker."""
+        rows = await self.prepare_proactive_message(message)
+        for row in rows:
+            await self.store.outbox_enqueue(
+                dedup_key=row["dedup_key"], account_id=row["account_id"],
+                channel=row["channel"], scope=row["scope"],
+                chat_id=row["chat_id"], thread_id=row["thread_id"],
+                payload=row["payload"])
+        if rows:
+            self.wake_outbox_worker()
+
+    async def after_push_enqueued(self, count: int) -> None:
+        self.wake_outbox_worker()
+        await self.store.record_activity(
+            level="info", kind="push", title="Muse 主动消息已入队",
+            detail=f"{count} 个投递目标已可靠入队，等待发送。")
+
+    async def prepare_bound_session_message(
+        self, bindings: list[SessionBinding], message: MuseMessage
+    ) -> list[dict[str, Any]]:
+        token = channel_account_context.set(self.account_id)
+        try:
+            config = self.push_manager.config
+            if not config.enabled:
+                return []
+            rows: list[dict[str, Any]] = []
+            for binding in bindings:
+                if (
+                    not self.owns_channel(binding.channel)
+                    or binding.channel.value not in config.channels
+                ):
+                    continue
+                target = dict(
+                    channel=binding.channel, scope=binding.scope,
+                    chat_id=binding.chat_id,
+                    thread_id=parse_thread_id_from_conversation_key(
+                        binding.conversation_key),
+                    label=binding.muse_session_title, source="binding",
+                )
+                text = self._append_credential_notice(
+                    message.text, message.credential_cards, session_id=message.session_id
+                )
+                if config.include_source_prefix and text:
+                    text = (f"[Muse 子对话推送 · "
+                            f"{_literal_label(binding.muse_session_title)}]\n{text}")
+                rows.extend(await self._prepare_push_rows(
+                    [target], text, message.attachments,
+                    choices=message.choices, session_id=message.session_id,
+                    dedup_seed=f"bound:{message.session_id or ''}:{message.seq}:{message.message_id}"))
+            return rows
+        finally:
+            channel_account_context.reset(token)
+
+    async def handle_bound_session_message(
+        self, binding: SessionBinding, message: MuseMessage
+    ) -> None:
+        rows = await self.prepare_bound_session_message([binding], message)
+        for row in rows:
+            await self.store.outbox_enqueue(
+                dedup_key=row["dedup_key"], account_id=row["account_id"],
+                channel=row["channel"], scope=row["scope"],
+                chat_id=row["chat_id"], thread_id=row["thread_id"],
+                payload=row["payload"])
+        if rows:
+            self.wake_outbox_worker()
+
 
     async def send_proactive_manual(
         self,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextvars
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -17,6 +18,12 @@ from muse_connect.models import (
 )
 
 InboundHandler = Callable[[InboundMessage], Awaitable[None]]
+
+# Muse account whose per-account bot should serve the current operation.
+# Set by router/dispatch; read by multi-bot adapters (Telegram).
+channel_account_context: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "channel_account_context", default=None
+)
 ReactionHandler = Callable[[ReactionEvent], Awaitable[None]]
 
 
@@ -210,8 +217,15 @@ class ChannelRegistry:
     def unregister(self, channel_type: ChannelType) -> ChannelAdapter | None:
         return self._adapters.pop(channel_type, None)
 
-    def get(self, channel_type: ChannelType) -> ChannelAdapter | None:
-        return self._adapters.get(channel_type)
+    def get(
+        self, channel_type: ChannelType, account_id: str | None = None
+    ) -> ChannelAdapter | None:
+        adapter = self._adapters.get(channel_type)
+        if adapter is not None and account_id:
+            for_account = getattr(adapter, "for_account", None)
+            if for_account is not None:
+                return for_account(account_id)
+        return adapter
 
     def all(self) -> list[ChannelAdapter]:
         return list(self._adapters.values())

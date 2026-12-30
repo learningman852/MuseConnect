@@ -13,7 +13,7 @@ import signal
 import subprocess
 import sys
 from collections.abc import AsyncIterator
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -25,6 +25,7 @@ import uvicorn
 from fastapi import FastAPI
 
 from muse_connect import __version__
+from muse_connect.account_proxy import AccountProxyManager
 from muse_connect.channels.base import ChannelAdapter, ChannelRegistry
 from muse_connect.config import Settings
 from muse_connect.core.diagnostics import failure_fields
@@ -59,14 +60,25 @@ if TYPE_CHECKING:
 _LOG = logging.getLogger(__name__)
 
 
-def _build_gateway(settings: Settings, *, proxy_manager: ProxyManager) -> MuseClient:
+def _build_gateway(
+    settings: Settings,
+    *,
+    proxy_manager: ProxyManager,
+    account_proxy: AccountProxyManager | None = None,
+) -> MuseClient:
     if settings.muse_connect_mock:
         from muse_connect.muse.mock import MockMuseGateway
 
         return MockMuseGateway(settings)
     from muse_connect.muse.gateway import MuseGateway
 
-    return MuseGateway(settings, proxy_manager=proxy_manager)
+    return MuseGateway(
+        settings,
+        proxy_manager=proxy_manager,
+        account_proxy_resolver=(
+            account_proxy.resolver_for("default") if account_proxy is not None else None
+        ),
+    )
 
 
 class ChannelLifecycleManager:
@@ -119,8 +131,16 @@ class ChannelLifecycleManager:
 
                 return QQBotAdapter(self.settings, proxy_manager=self.proxy_manager)
             case ChannelType.TELEGRAM:
-                from muse_connect.channels.telegram import TelegramAdapter
+                from muse_connect.channels.telegram import (
+                    MultiTelegramAdapter,
+                    TelegramAdapter,
+                )
 
+                bots = self.settings.telegram_bots()
+                if len(bots) > 1 or (bots and "default" not in bots):
+                    return MultiTelegramAdapter(
+                        self.settings, bots, proxy_manager=self.proxy_manager
+                    )
                 return TelegramAdapter(self.settings, proxy_manager=self.proxy_manager)
             case ChannelType.FEISHU:
                 from muse_connect.channels.feishu import FeishuAdapter
@@ -234,8 +254,16 @@ class ChannelLifecycleManager:
         async with self._lock:
             for channel_type in tuple(self._prepared):
                 self._unregister_adapter(channel_type)
-        for channel_type in IM_CHANNELS:
-            await self.sync_channel(channel_type, start_now=start_now)
+        results = await asyncio.gather(
+            *(self.sync_channel(ct, start_now=start_now) for ct in IM_CHANNELS),
+            return_exceptions=True)
+        for channel_type, outcome in zip(IM_CHANNELS, results):
+            if isinstance(outcome, BaseException) and not isinstance(
+                outcome, asyncio.CancelledError
+            ):
+                _LOG.warning(
+                    "channel %s start failed (%s)",
+                    channel_type, type(outcome).__name__)
 
     async def stop_all(self) -> None:
         async with self._lock, AsyncExitStack() as stack:
@@ -253,6 +281,12 @@ class ChannelLifecycleManager:
                     await self.sync_channel(channel_type, start_now=True)
                 except Exception as exc:
                     _LOG.warning("Could not reload %s adapter (%s)", channel_type, type(exc).__name__)
+
+
+async def _cancel_task(task: asyncio.Task) -> None:
+    task.cancel()
+    with suppress(asyncio.CancelledError):
+        await task
 
 
 def _iso_utc(timestamp: float) -> str:
@@ -335,11 +369,14 @@ def build_runtime(settings: Settings) -> FastAPI:
     # watcher cursor must start over with them and stay out of the live database.
     store = StateStore(Path(":memory:") if settings.muse_connect_mock else settings.db_path)
     proxy_manager = ProxyManager(settings)
+    account_proxy = AccountProxyManager(settings)
     push_manager = PushConfigManager(settings)
     settings_manager = RuntimeSettingsManager(settings)
     update_checker = UpdateChecker(settings, proxy_manager)
     update_manager = OnlineUpdateManager(settings, proxy_manager, checker=update_checker)
-    muse = _build_gateway(settings, proxy_manager=proxy_manager)
+    muse = _build_gateway(
+        settings, proxy_manager=proxy_manager, account_proxy=account_proxy
+    )
     stt = STTClient(settings, proxy_manager=proxy_manager)
     tts = TTSClient(settings, proxy_manager=proxy_manager)
     channels = ChannelRegistry()
@@ -361,13 +398,14 @@ def build_runtime(settings: Settings) -> FastAPI:
     watcher = MuseWatcher(
         cast(MuseClient, _WatcherGateway(router)),
         store,
-        on_proactive_message=router.handle_proactive_message,
+        on_proactive_message=router.prepare_proactive_message,
+        on_push_enqueued=router.after_push_enqueued,
         on_approval=router.handle_approval_event,
         on_auth_error=router.handle_auth_error,
         poll_interval=settings.muse_watch_interval_sec,
         should_include_quoted=lambda: push_manager.config.forward_mode == "all_unhandled",
         should_watch_bound_sessions=lambda: push_manager.config.watch_bound_sessions,
-        on_bound_session_message=router.handle_bound_session_message,
+        on_bound_session_message=router.prepare_bound_session_message,
         followup_cursors=getattr(muse, "followup_cursors", None),
         on_followup=router.deliver_followup,
         is_push_enabled=lambda: push_manager.config.enabled,
@@ -385,6 +423,7 @@ def build_runtime(settings: Settings) -> FastAPI:
         stt,
         tts,
         proxy_manager=proxy_manager,
+        account_proxy=account_proxy,
         started_at=started_at,
         push_manager=push_manager,
         settings_manager=settings_manager,
@@ -409,18 +448,42 @@ def build_runtime(settings: Settings) -> FastAPI:
             await proxy_manager.load_from_store(store)
             await push_manager.load_from_store(store)
             stack.push_async_callback(muse.close)
-            await muse.connect()
             stack.push_async_callback(_app.state.accounts.close)
-            await _app.state.accounts.initialize()
             stack.push_async_callback(channel_manager.stop_all)
-            await channel_manager.sync_all(start_now=True)
-            await _app.state.accounts.sync_watchers()
             if not settings_listener_registered:
                 settings_manager.add_change_listener(channel_manager.on_settings_changed)
                 settings_listener_registered = True
             stack.push_async_callback(watcher.stop)
             watcher.poll_interval = max(0.5, settings.muse_watch_interval_sec)
+            # Startup decoupling: console + primary watcher/outbox come up
+            # immediately; account restore, channel sync and gateway connect
+            # run concurrently in the background, each account syncing as
+            # soon as it is ready. Failures are isolated and logged.
             await watcher.start()
+            router.start_outbox_worker()
+
+            async def _bootstrap() -> None:
+                async def _guarded(name, coro):
+                    try:
+                        await coro
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        _LOG.warning(
+                            "startup %s failed (%s); continuing",
+                            name, type(exc).__name__)
+                await asyncio.gather(
+                    _guarded("account_proxy", account_proxy.initialize()),
+                    _guarded("muse_connect", muse.connect()),
+                    _guarded("channels", channel_manager.sync_all(start_now=True)),
+                    _guarded("accounts", _app.state.accounts.initialize()),
+                )
+                await _guarded(
+                    "sync_watchers", _app.state.accounts.sync_watchers())
+                router.wake_outbox_worker()
+
+            bootstrap = asyncio.create_task(_bootstrap(), name="startup-bootstrap")
+            stack.push_async_callback(_cancel_task, bootstrap)
             yield
 
     return create_app(context, lifespan)
@@ -571,13 +634,16 @@ def _doctor(settings: Settings) -> int:
     )
 
     if settings.telegram_enabled:
-        check(
-            bool(settings.telegram_bot_token.strip()),
-            "Telegram",
-            "已配置机器人 Token"
-            if settings.telegram_bot_token.strip()
-            else "请设置 TELEGRAM_BOT_TOKEN。",
-        )
+        try:
+            telegram_bots = settings.telegram_bots()
+            telegram_detail = (
+                f"已配置 {len(telegram_bots)} 个账号 bot"
+                if telegram_bots
+                else "请设置 TELEGRAM_BOT_TOKEN 或 TELEGRAM_ACCOUNT_BOTS。"
+            )
+        except ValueError as exc:
+            telegram_bots, telegram_detail = {}, str(exc)
+        check(bool(telegram_bots), "Telegram", telegram_detail)
         check(
             bool(settings.telegram_users or settings.telegram_groups),
             "Telegram 白名单",

@@ -118,12 +118,17 @@ def _save_media(media_dir: Path, name: str, data: bytes) -> Path:
     return path.resolve()
 
 
-def _kind(mime: str, resource_kind: str) -> AttachmentKind:
+def _kind(mime: str, resource_kind: str, filename: str = "") -> AttachmentKind:
     if resource_kind == "voice":
         return AttachmentKind.VOICE
     for kind in (AttachmentKind.IMAGE, AttachmentKind.AUDIO, AttachmentKind.VIDEO):
         if mime.startswith(f"{kind.value}/") or resource_kind == kind.value:
             return kind
+    suffix = PurePosixPath(filename).suffix.lower()
+    if suffix in (".mp4", ".mov", ".webm", ".mkv"):
+        return AttachmentKind.VIDEO
+    if suffix in (".png", ".jpg", ".jpeg", ".gif", ".webp"):
+        return AttachmentKind.IMAGE
     return AttachmentKind.FILE
 
 
@@ -147,14 +152,14 @@ async def extract_attachments_from_event(
         except GatewayError as exc:
             if exc.status == 401:
                 raise
-            _LOG.warning("Muse media download failed (HTTP %s)", exc.status)
+            _LOG.warning("Muse media download failed (HTTP %s) kind=%s name=%s", exc.status, resource["kind"], name)
             continue
         except (OSError, CurlError, ValueError) as exc:
-            _LOG.warning("Muse media download failed (%s)", type(exc).__name__)
+            _LOG.warning("Muse media download failed (%s) kind=%s name=%s", type(exc).__name__, resource["kind"], name)
             continue
         attachments.append(
             Attachment(
-                kind=_kind(mime, resource["kind"]),
+                kind=_kind(mime, resource["kind"], name),
                 filename=path.name,
                 mime_type=mime,
                 local_path=str(path),
