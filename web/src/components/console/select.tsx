@@ -6,6 +6,7 @@ interface ConsoleSelectProps<T extends string> {
   id?: string;
   name?: string;
   label: string;
+  placeholder?: string;
   value: T;
   options: readonly (readonly [value: T, label: string])[];
   onChange: (value: T) => void;
@@ -15,7 +16,7 @@ interface ConsoleSelectProps<T extends string> {
 }
 
 export function ConsoleSelect<T extends string>({
-  id, name, label, value, options, onChange, disabled, invalid, describedBy,
+  id, name, label, placeholder, value, options, onChange, disabled, invalid, describedBy,
 }: ConsoleSelectProps<T>) {
   const generatedId = useId();
   const triggerId = id ?? generatedId;
@@ -29,7 +30,7 @@ export function ConsoleSelect<T extends string>({
     }}>
       <Select.Trigger id={triggerId} className="select-trigger" aria-invalid={invalid || undefined}
         aria-describedby={describedBy} title={selected?.[1]}>
-        <span className="select-value"><Select.Value /></span>
+        <span className="select-value"><Select.Value placeholder={placeholder} /></span>
         <Select.Icon asChild><ChevronDown className="select-chevron" size={16} aria-hidden="true" /></Select.Icon>
       </Select.Trigger>
       <Select.Portal>

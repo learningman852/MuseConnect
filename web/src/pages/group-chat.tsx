@@ -461,25 +461,36 @@ function StrategyTab({ api, group, notify, reload, onDeleted }: {
 }
 
 type OutputForm = {
+  account_id: string;
   candidate: string; channel: ImChannel; scope: "group" | "private"; chat_id: string; thread_id: string; label: string;
   sync_mode: OutputSyncMode; include_user_messages: boolean; include_attachments: boolean;
   inbound_enabled: boolean; inbound_trigger: InboundTriggerMode; inbound_prefix: string;
 };
 
 const emptyOutput: OutputForm = {
+  account_id: "",
   candidate: "", channel: "telegram", scope: "group", chat_id: "", thread_id: "", label: "",
   sync_mode: "all_bot_replies", include_user_messages: true, include_attachments: true,
   inbound_enabled: true, inbound_trigger: "mention_or_prefix", inbound_prefix: "",
 };
 
 function candidateKey(candidate: GroupOutputCandidate) {
-  return [candidate.source, candidate.channel, candidate.scope, candidate.chat_id, candidate.thread_id ?? ""].join(":");
+  return [candidate.source, candidate.channel, candidate.account_id ?? "", candidate.scope, candidate.chat_id, candidate.thread_id ?? ""].join(":");
 }
 
-function OutputsTab({ api, group, notify, reload }: {
+function OutputsTab({ api, group, notify, reload, accounts }: {
+  accounts: Accounts;
   api: ConsoleApi; group: GroupChat; notify: Notify; reload: () => Promise<GroupChat | undefined>;
 }) {
   const [form, setForm] = useState<OutputForm>(emptyOutput);
+  const connections = useResource(api.connections);
+  const bots = connections.data?.bots.filter((bot) => bot.configured) ?? [];
+  function botLabel(key: string | null) {
+    const id = key || "default";
+    const bot = bots.find((item) => item.account_id === id);
+    const account = accounts.data?.find((item) => item.id === id);
+    return [account ? accountName(account) : "未绑定", bot?.bot_username && `@${bot.bot_username}`].filter(Boolean).join(" · ");
+  }
   const [busy, setBusy] = useState("");
   const [removing, setRemoving] = useState<GroupOutputBinding>();
   const [showForm, setShowForm] = useState(!group.outputs.length);
@@ -495,6 +506,7 @@ function OutputsTab({ api, group, notify, reload }: {
     }
     setForm({
       ...form, candidate: key, channel: candidate.channel, scope: candidate.scope, chat_id: candidate.chat_id,
+      account_id: candidate.account_id ?? (bots.some((bot) => bot.account_id === "default") ? "default" : ""),
       thread_id: candidate.thread_id ?? "", label: candidate.label,
     });
   }
@@ -506,6 +518,7 @@ function OutputsTab({ api, group, notify, reload }: {
     try {
       await api.addGroupOutput(group.group_id, {
         channel: form.channel, scope: form.scope, chat_id: form.chat_id.trim(),
+        account_id: form.channel === "telegram" ? form.account_id || null : null,
         thread_id: form.thread_id.trim() || null, label: form.label.trim() || form.chat_id.trim(),
         sync_mode: form.sync_mode, include_user_messages: form.include_user_messages,
         include_attachments: form.include_attachments, inbound_enabled: form.inbound_enabled,
@@ -578,6 +591,7 @@ function OutputsTab({ api, group, notify, reload }: {
           <div className="gc-output-identity">
             <strong>{binding.label || channelLabel(binding.channel)}</strong>
             <span>{channelLabel(binding.channel)} / {scopeLabel(binding.scope)} / {binding.chat_id}</span>
+            {binding.channel === "telegram" && <span>Bot：{botLabel(binding.account_id)}</span>}
             {binding.thread_id && <span>话题 {binding.thread_id}</span>}
           </div>
           <div className="gc-output-actions">
@@ -635,14 +649,15 @@ function OutputsTab({ api, group, notify, reload }: {
           onChange={(event) => chooseCandidate(event.target.value)}>
           <option value="">手动填写</option>
           {candidates.data.map((candidate) => <option key={candidateKey(candidate)} value={candidateKey(candidate)}>
-            {channelLabel(candidate.channel)} / {scopeLabel(candidate.scope)} / {candidate.label}
+            {channelLabel(candidate.channel)} / {scopeLabel(candidate.scope)} / {candidate.label || candidate.chat_id}
+            {candidate.channel === "telegram" && ` · ${botLabel(candidate.account_id)}`}
           </option>)}
         </select>
       </div>}
       <div className="gc-field-row">
         <label>平台
           <select className="gc-select" value={form.channel}
-            onChange={(event) => setForm({ ...form, channel: event.target.value as ImChannel })}>
+            onChange={(event) => setForm({ ...form, candidate: "", account_id: "", thread_id: "", channel: event.target.value as ImChannel })}>
             {imChannels.map((channel) => <option key={channel} value={channel}>{channelLabel(channel)}</option>)}
           </select>
         </label>
@@ -654,6 +669,15 @@ function OutputsTab({ api, group, notify, reload }: {
           </select>
         </label>
       </div>
+      {form.channel === "telegram" && <div className="gc-field">
+        <label htmlFor="gc-bot">收发 Bot</label>
+        <select id="gc-bot" className="gc-select" value={form.account_id} required={!!bots.length}
+          onChange={(event) => setForm({ ...form, account_id: event.target.value, candidate: "" })}>
+          <option value="">{bots.length ? "请选择 Bot" : "默认 Bot"}</option>
+          {bots.map((bot) => <option key={bot.account_id} value={bot.account_id}>{botLabel(bot.account_id)}</option>)}
+        </select>
+        <p className="gc-hint">把所选 Bot 加入群，并将群 ID 加入 Telegram 群白名单。普通群消息按回流触发方式处理，命令不会进入讨论。</p>
+      </div>}
       <div className="gc-field">
         <label htmlFor="gc-chat-id">Chat ID</label>
         <input id="gc-chat-id" className="gc-input" required value={form.chat_id}
@@ -1442,7 +1466,7 @@ export function GroupChatPage({ api, accounts, notify }: {
             notify={notify} reload={reload} />}
           {tab === "strategy" && <StrategyTab key={group.group_id} api={api} group={group} notify={notify} reload={reload}
             onDeleted={() => { setGroup(undefined); setSelectedId(undefined); void refreshGroups(); }} />}
-          {tab === "outputs" && <OutputsTab key={group.group_id} api={api} group={group} notify={notify} reload={reload} />}
+          {tab === "outputs" && <OutputsTab key={group.group_id} api={api} group={group} accounts={accounts} notify={notify} reload={reload} />}
         </div>
       </> : <div className="gc-settings-empty">{groupLoading ? <Busy>正在读取设置</Busy> : <p className="gc-hint">
         选择群聊后查看成员、策略与输出绑定。

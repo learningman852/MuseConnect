@@ -74,10 +74,15 @@ _GROUP_COMMANDS = {
     name: desc for name, desc in _USER_COMMANDS.items() if name not in {"start", "info"}
 }
 _ADMIN_COMMANDS = _USER_COMMANDS | {
+    "menu": "打开 Muse 管理中心",
     "approve": "处理 Muse 审批",
     "proxy": "查看或设置代理",
     "sync": "同步 Telegram 命令菜单",
     "push": "管理 Muse 主动推送转发",
+    "accounts": "管理 Bot · 查看账号状态",
+    "quota": "管理 Bot · 刷新周额度",
+    "best": "管理 Bot · 推荐提问账号",
+    "ask": "管理 Bot · 独立提问",
 }
 _CALLBACK_COMMANDS = {"sync", "status", "chats", "new", "help", "push"}
 
@@ -179,6 +184,8 @@ def _reaction_emojis(reactions: list[dict[str, Any]]) -> dict[str, None]:
 
 def _callback_command(data: str) -> str | None:
     prefix, _, body = data.partition(":")
+    if prefix == "mc" and re.fullmatch(r"[a-z]+(?::[a-zA-Z0-9_-]{1,40})?", body):
+        return f"/menu {body}"
     if prefix == "approve":
         approval_id, _, choice = body.partition(":")
         if approval_id and choice:
@@ -503,8 +510,14 @@ class TelegramAdapter(ChannelAdapter):
             return
 
         text, mentioned = self._strip_mention(message.get("text") or message.get("caption") or "")
+        if re.match(r"^/\w+@\w+", text):
+            return
         reply = message.get("reply_to_message") or {}
         reply_sender = reply.get("from") or {}
+        if (text not in ("/menu", "/start") and scope == ChatScope.PRIVATE
+                and self.bot_id is not None and reply_sender.get("id") == self.bot_id
+                and (reply.get("text") or "").startswith("MuseConnect · 回复此消息")):
+            text = "/menu reply"
         mentioned |= self.bot_id is not None and reply_sender.get("id") == self.bot_id
         media = []
         if photos := message.get("photo"):
@@ -694,15 +707,16 @@ class TelegramAdapter(ChannelAdapter):
             caption = None
         chunks = [chunk for chunk in split_telegram_markdown(text) if chunk.strip()]
         keyboard = {"reply_markup": {"inline_keyboard": message.buttons}} if message.buttons else {}
+        if message.metadata.get("force_reply"):
+            keyboard = {"reply_markup": {"force_reply": True, "input_field_placeholder": "输入文字，回复这条提示"}}
 
         first_id = interactive_id = None
         attachment_errors: list[Exception] = []
         failed_attachments: list[Attachment] = []
         for index, chunk in enumerate(chunks):
             markup = keyboard if index == len(chunks) - 1 else {}
-            sent_id = _message_id(
-                await self._formatted_api("sendMessage", {**params, **markup, "text": chunk})
-            )
+            send = self._api if message.metadata.get("plain_text") else self._formatted_api
+            sent_id = _message_id(await send("sendMessage", {**params, **markup, "text": chunk}))
             first_id = first_id or sent_id
             if markup:
                 interactive_id = sent_id

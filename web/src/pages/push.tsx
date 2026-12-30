@@ -6,6 +6,8 @@ import {
 import { AlertDialog } from "radix-ui";
 import { Badge, Busy, Trouble, type Notify } from "@/components/console/primitives";
 import { ConsoleSelect } from "@/components/console/select";
+import { accountName, type Accounts } from "@/components/console/accounts";
+import { TelegramPanel } from "@/components/console/telegram-control";
 import { Button } from "@/components/motion/button/base";
 import { Checkbox } from "@/components/motion/checkbox";
 import { Input } from "@/components/motion/input";
@@ -171,6 +173,7 @@ function PolicyPanel({ data, busy, saving, onSave }: {
   data: PushConfigResponse; busy: boolean; saving: boolean; onSave: (patch: PolicyPatch) => Promise<boolean>;
 }) {
   const saved = data.config;
+  const [moreChannels, setMoreChannels] = useState(false);
   const [edits, setEdits] = useState<PolicyPatch>({});
   const patch = policyPatch(saved, edits);
   const draft = { ...saved, ...patch };
@@ -201,7 +204,7 @@ function PolicyPanel({ data, busy, saving, onSave }: {
             <PushToggle label="开启 Muse 主动消息自动转发" checked={draft.enabled} disabled={busy}
               onChange={(enabled) => change("enabled", enabled)} />
             <ul className="push-channel-list" aria-label="IM 转发渠道">
-              {imChannels.map((channel) => {
+              {imChannels.filter((channel) => moreChannels || channel === "telegram" || data.channels.some((item) => item.channel === channel && item.enabled)).map((channel) => {
                 const diagnostic = data.channels.find((item) => item.channel === channel);
                 const { label: name, icon: Icon } = imPlatforms[channel];
                 const state = channelState(diagnostic);
@@ -227,6 +230,9 @@ function PolicyPanel({ data, busy, saving, onSave }: {
                 </li>;
               })}
             </ul>
+            <Button type="button" variant="ghost" size="sm" aria-expanded={moreChannels} onClick={() => setMoreChannels(!moreChannels)}>
+              {moreChannels ? "收起其他渠道" : "其他转发渠道"}
+            </Button>
           </div>
           <div className="push-policy-column">
             <fieldset className="push-modes" disabled={busy}>
@@ -485,7 +491,7 @@ function SendPanel({ api, notify }: { api: ConsoleApi; notify: Notify }) {
   );
 }
 
-export function PushPage({ api, notify, onUpdated }: { api: ConsoleApi; notify: Notify; onUpdated: () => void }) {
+export function PushPage({ api, accounts, notify, onUpdated }: { api: ConsoleApi; accounts: Accounts; notify: Notify; onUpdated: () => void }) {
   const { data, loading, error, refresh, update } = useResource(api.getPushConfig);
   const [operation, setOperation] = useState<ConfigEdit["kind"] | "poll" | "reconnect">();
   const busy = loading || !!operation;
@@ -563,8 +569,8 @@ export function PushPage({ api, notify, onUpdated }: { api: ConsoleApi; notify: 
     <div className="page push-page">
       <header className="page-heading push-heading">
         <div>
-          <h1>主动推送</h1>
-          <p>自动将 Muse 主动消息、定时任务输出与子对话通知转发至已开启的 IM 渠道，或直接主动下发通知。</p>
+          <h1>Telegram 与通知</h1>
+          <p>在「账号管理」绑定 Bot，在「系统设置」启用 Telegram 并填写管理员 ID。私聊 Bot 发送 /push here 订阅当前账号。</p>
         </div>
         <div className="page-actions">
           <Button variant="outline" size="sm" className="action-button" disabled={busy || !data}
@@ -582,6 +588,8 @@ export function PushPage({ api, notify, onUpdated }: { api: ConsoleApi; notify: 
         </div>
       </header>
       <div className="push-sections">
+        <TelegramPanel api={api} accounts={accounts} notify={notify} />
+        <h2 className="section-heading">消息推送 · {accounts.current ? accountName(accounts.current) : "当前账号"}</h2>
         {!!error && <Trouble retry={busy ? undefined : () => void refresh()}>{errorText(error, "读取推送配置失败。")}</Trouble>}
         {!data && loading && <Busy>正在读取推送配置</Busy>}
         {data && <>

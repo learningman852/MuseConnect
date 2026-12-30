@@ -13,7 +13,7 @@ from muse_connect.models import ChannelType, InboundMessage
 from muse_connect.muse.quota import QuotaAuthError, QuotaError, decode_quota
 from tests.test_accounts import HEADERS, login, select
 from tests.test_muse import Wire
-from tests.test_router import isolated_settings
+from tests.test_router import isolated_settings, wait_for_sent
 from tests.test_yolo_mode import _FakeAdapter
 
 URL = "/api/account-routing"
@@ -189,9 +189,12 @@ def test_im_assignment_routes_messages_notifications_approvals_and_yolo(app):
             adapter.sent.clear()
         primary.muse.enqueue_proactive_message("only-qq")
         profile.muse.enqueue_proactive_message("only-telegram")
-        poll = c.post("/api/push/poll-now", headers=HEADERS).json()
-        assert poll["ok"] and poll["watched_sessions"] == 2
-        assert c.get("/api/push/config", headers=HEADERS).json()["watcher"]["watched_sessions"] == 2
+        for account, context in (("default", primary), (key, profile)):
+            poll = c.post("/api/push/poll-now", headers=select(account)).json()
+            assert poll["ok"] and poll["watched_sessions"] == 1
+            config = c.get("/api/push/config", headers=select(account)).json()
+            assert config["account_id"] == account and config["watcher"]["watched_sessions"] == 1
+            c.portal.call(wait_for_sent, context.store, 1, account)
         assert any("only-telegram" in m.text for m in tg.sent)
         assert all("only-qq" not in m.text for m in tg.sent)
         assert any("only-qq" in m.text for m in qq.sent)

@@ -13,22 +13,22 @@ import { Mark, StreamIndicator } from "./primitives";
 import { ThemeSwitcher } from "./theme-switcher";
 
 const navGroups = [
-  { id: "core", title: "控制台", items: [
+  { id: "core", title: "Muse 工作台", items: [
     { id: "overview", path: "/", title: "总览", icon: LayoutGrid },
+    { id: "cookie", path: "/cookie", title: "账号管理", icon: UsersRound },
+    { id: "push", path: "/push", title: "Telegram 与通知", icon: BellRing },
     { id: "chat", path: "/chat", title: "对话台", icon: MessageSquare },
     { id: "group-chat", path: "/groups", title: "群聊", icon: MessagesSquare },
-    { id: "info", path: "/info", title: "信息查询", icon: Compass },
     { id: "approvals", path: "/approvals", title: "审批管理", icon: ShieldCheck },
-    { id: "activity", path: "/activity", title: "实时日志", icon: Activity },
   ] },
-  { id: "platforms", title: "平台与自动化", items: [
-    { id: "push", path: "/push", title: "主动推送", icon: BellRing },
+  { id: "system", title: "管理", items: [
+    { id: "activity", path: "/activity", title: "实时日志", icon: Activity },
+    { id: "settings", path: "/settings", title: "系统设置", icon: SlidersHorizontal },
+  ] },
+  { id: "extra", title: "更多工具", items: [
+    { id: "info", path: "/info", title: "信息查询", icon: Compass },
     { id: "acp", path: "/acp", title: "ACP 接入", icon: SquareTerminal },
     { id: "api-access", path: "/api-access", title: "API 接入", icon: Plug },
-  ] },
-  { id: "system", title: "系统", items: [
-    { id: "settings", path: "/settings", title: "系统设置", icon: SlidersHorizontal },
-    { id: "cookie", path: "/cookie", title: "账号管理", icon: UsersRound },
     { id: "proxy", path: "/proxy", title: "网络代理", icon: Network },
     { id: "about", path: "/about", title: "关于与更新", icon: Info },
   ] },
@@ -96,6 +96,10 @@ export function Shell({
   children, accountMenu, page, go, stream, pending, connectedChannels, version, hasUpdate, onLogout, ...appearance
 }: ShellProps) {
   const [drawer, setDrawer] = useState(false);
+  const [expanded, setExtraOpen] = useState(false);
+  useEffect(() => {
+    if (navGroups[2].items.some((item) => item.id === page)) setExtraOpen(true);
+  }, [page]);
   const workspace = useRef<HTMLElement>(null);
   const pageTitle = pages.find(({ id }) => id === page)?.title;
   useLayoutEffect(() => { workspace.current?.scrollTo(0, 0); }, [page]);
@@ -124,14 +128,16 @@ export function Shell({
         {navGroups.map(({ id: group, title, items }) => (
           <div className="nav-group" role="group" key={group} aria-labelledby={`nav-${scope}-${group}`}>
             <div className="nav-group-heading">
-              <span id={`nav-${scope}-${group}`}>{title}</span>
-              {group === "platforms" && connectedChannels !== undefined && (
+              {group === "extra" ? <button type="button" className="nav-expand" id={`nav-${scope}-${group}`}
+                aria-expanded={expanded} onClick={() => setExtraOpen(!expanded)}>{title}<ChevronRight size={14} /></button>
+                : <span id={`nav-${scope}-${group}`}>{title}</span>}
+              {group === "system" && connectedChannels !== undefined && (
                 <span className="nav-online" data-online={connectedChannels > 0} title={`${connectedChannels} 个 IM 渠道已连接`}>
                   {connectedChannels} 在线
                 </span>
               )}
             </div>
-            {items.map(({ id, path, icon: Icon, title }) => (
+            {(group !== "extra" || expanded) && items.map(({ id, path, icon: Icon, title }) => (
               <a key={id} href={path} onClick={(event) => navigate(event, id)} aria-current={id === page ? "page" : undefined}>
                 <Icon size={15} strokeWidth={1.75} aria-hidden="true" />
                 <span>{title}</span>

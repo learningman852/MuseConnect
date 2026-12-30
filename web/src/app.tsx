@@ -1,5 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { ArrowRight, KeyRound, LoaderCircle, RefreshCw } from "lucide-react";
+import { ArrowRight, Eye, EyeOff, KeyRound, LoaderCircle, RefreshCw, UserRound } from "lucide-react";
 import { MotionConfig } from "motion/react";
 import { AnimatedToastStack, useAnimatedToastStack } from "@/components/motion/animated-toast-stack";
 import { Button } from "@/components/motion/button/base";
@@ -10,7 +10,7 @@ import { accountName, AccountMenu, useAccounts } from "@/components/console/acco
 import { sessionKey, useLiveActivity } from "@/hooks/use-live-activity";
 import { useResource } from "@/hooks/use-resource";
 import { useTheme } from "@/hooks/use-theme";
-import { ACCOUNT_KEY, ApiError, createApi, errorText, health, PRIMARY_ACCOUNT, TOKEN_KEY, verify } from "@/lib/api";
+import { ACCOUNT_KEY, ApiError, createApi, errorText, health, login, logout, PRIMARY_ACCOUNT, session, type ConsoleSession } from "@/lib/api";
 import { isImChannel } from "@/lib/channels";
 import type { ActivityEvent, ApprovalRequest, Health } from "@/lib/contracts";
 import { LocaleProvider } from "@/lib/i18n";
@@ -57,10 +57,9 @@ const PushPage = lazy(() => import("@/pages/push").then(({ PushPage }) => ({ def
 const SettingsPage = lazy(() => import("@/pages/settings").then(({ SettingsPage }) => ({ default: SettingsPage })));
 
 function Console({
-  healthInfo, token, onLogout, onExpired, appearance, accountId, selectAccount, drafts,
+  healthInfo, onLogout, onExpired, appearance, accountId, selectAccount, drafts,
 }: {
   healthInfo: Health;
-  token: string;
   onLogout: () => void;
   onExpired: () => void;
   appearance: ReturnType<typeof useTheme>;
@@ -69,7 +68,7 @@ function Console({
   drafts: AccountDrafts;
 }) {
   const { toasts, showToast: notify, dismissToast, pause, resume } = useAnimatedToastStack({ limit: 4 });
-  const api = useMemo(() => createApi(token, accountId), [token, accountId]);
+  const api = useMemo(() => createApi(accountId), [accountId]);
   const status = useResource(api.status);
   const [updateRequest, setUpdateRequest] = useState({ force: false });
   const readUpdate = useCallback((signal: AbortSignal) => api.checkUpdate(updateRequest.force, signal), [api, updateRequest]);
@@ -134,18 +133,13 @@ function Console({
   }, [refreshStatus]);
 
   useEffect(() => {
-    if (!healthInfo.auth_required || !(status.error instanceof ApiError) || status.error.status !== 401) return;
+    if (!(status.error instanceof ApiError) || status.error.status !== 401) return;
     const controller = new AbortController();
-    // A protected endpoint can also return 401 when Muse's upstream Cookie
-    // expires. Verify the administrator token independently before signing out.
-    void verify(token, controller.signal).then(
-      (result) => { if (!controller.signal.aborted && !result.ok) onExpired(); },
-      (error: unknown) => {
-        if (!controller.signal.aborted && error instanceof ApiError && error.status === 401) onExpired();
-      },
-    );
+    void session(controller.signal).then((result) => {
+      if (!controller.signal.aborted && !result.authenticated) onExpired();
+    }).catch(() => undefined);
     return () => controller.abort();
-  }, [status.error, healthInfo.auth_required, token, onExpired]);
+  }, [status.error, onExpired]);
 
   // The SSE subscription stays mounted when the approvals page opens or closes.
   const readPending = useRef(refreshApprovals);
@@ -185,7 +179,9 @@ function Console({
     <Shell page={page} go={go} pending={pending} connectedChannels={connectedChannels} stream={live.state}
       accountMenu={<AccountMenu accounts={accounts} manage={manage.current} />}
       version={healthInfo.version} hasUpdate={!!updateCheck.data?.has_update && !updateCheck.data.error} {...appearance}
-      onLogout={healthInfo.auth_required ? () => { if (confirmLeave()) onLogout(); } : undefined}>
+      onLogout={() => {
+        if (confirmLeave()) void logout().then(onLogout).catch(() => notify({ status: "error", title: "退出失败，请检查网络后重试。" }));
+      }}>
       {page === "overview" && <OverviewPage status={status} api={api} notify={notify} go={go} accounts={accounts} />}
       <ErrorBoundary>
       <Suspense fallback={<Busy>正在载入页面</Busy>}>
@@ -203,7 +199,7 @@ function Console({
           onRemoved={(id) => drafts.delete(id)}
           onUpdated={() => { void refreshStatus(); void refreshApprovals(); }} />}
         {page === "proxy" && <ProxyPage api={api} notify={notify} onUpdated={() => void refreshStatus()} />}
-        {page === "push" && <PushPage api={api} notify={notify} onUpdated={() => void refreshStatus()} />}
+        {page === "push" && <PushPage key={api.accountId} api={api} accounts={accounts} notify={notify} onUpdated={() => void refreshStatus()} />}
         {page === "settings" && <SettingsPage api={api} notify={notify} channels={status.data?.channels} onDirtyChange={onDirtyChange}
           onUpdated={({ channel_statuses, reloaded_sections }) => {
             status.update((current) => current && { ...current, channels: channel_statuses });
@@ -251,44 +247,66 @@ function Console({
   </ErrorBoundary>;
 }
 
-function SignIn({ onSignIn, initialError }: { onSignIn: (token: string) => void; initialError: string }) {
-  const [token, setToken] = useState("");
+function SignIn({ onSignIn, initialError, mode }: { onSignIn: () => void; initialError: string; mode: ConsoleSession["mode"] }) {
+  const setup = mode === "setup";
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
+  const [confirmation, setConfirmation] = useState("");
+  const [visible, setVisible] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(initialError);
 
   async function submit(event: FormEvent) {
     event.preventDefault();
-    const candidate = token.trim();
-    if (!candidate || busy) return;
+    if (!username.trim() || !password || busy) return;
+    if (setup && password !== confirmation) return setError("两次密码不一致，请重新输入。");
     setBusy(true);
     setError("");
     try {
-      const result = await verify(candidate);
-      if (!result.ok) throw new ApiError(401, "管理员 Token 无效。");
-      onSignIn(candidate);
+      await login(username.trim(), password, setup);
+      if (!(await session()).authenticated) throw new ApiError(401, "无法建立登录会话，请允许本站 Cookie 后刷新重试。");
+      onSignIn();
     } catch (failure) {
-      setError(failure instanceof ApiError && failure.status === 401
-        ? "管理员 Token 无效，请检查后重试。"
-        : errorText(failure, "验证失败，请重试。"));
+      setError(errorText(failure, "登录失败，请重试。"));
     } finally {
       setBusy(false);
     }
   }
 
+  if (mode === "unconfigured") return <GateCard>
+    <p>尚未设置管理员。请在服务器本机通过 localhost 创建账号，或在服务端 .env 设置 ADMIN_USERNAME 和 ADMIN_PASSWORD（至少 12 位），重启后再登录。</p>
+    <Button variant="outline" onClick={() => location.reload()}><RefreshCw size={16} />重新检查</Button>
+  </GateCard>;
+
   return (
     <GateCard>
+      <p className="gate-hint">{setup ? "首次使用，请创建控制台管理员。" : "请使用控制台管理员账号登录。"}</p>
       <form className="gate-form" onSubmit={submit}>
-        <label htmlFor="admin-token">管理员 Token</label>
-        <div className="token-field"><KeyRound size={18} aria-hidden="true" />
-          <input id="admin-token" type="password" autoComplete="current-password" autoCapitalize="off"
-            spellCheck={false} required value={token} readOnly={busy} autoFocus
-            aria-invalid={!!error} aria-describedby={error ? "token-error" : undefined}
-            onChange={(event) => { setToken(event.target.value); setError(""); }} />
+        <label htmlFor="admin-username">账号</label>
+        <div className="token-field"><UserRound size={18} aria-hidden="true" />
+          <input id="admin-username" name="username" autoComplete="username" autoCapitalize="off" maxLength={64}
+            spellCheck={false} required value={username} readOnly={busy} autoFocus placeholder="管理员账号"
+            onChange={(event) => { setUsername(event.target.value); setError(""); }} />
         </div>
-        {error && <p className="field-error" id="token-error" role="alert">{error}</p>}
-        <Button type="submit" disabled={!token.trim() || busy} className="gate-submit">
+        <label htmlFor="admin-password">密码</label>
+        <div className="token-field"><KeyRound size={18} aria-hidden="true" />
+          <input id="admin-password" name="password" type={visible ? "text" : "password"} autoComplete={setup ? "new-password" : "current-password"}
+            required value={password} readOnly={busy} minLength={setup ? 12 : 1} maxLength={256} placeholder={setup ? "至少 12 个字符" : "输入密码"}
+            aria-invalid={!!error} aria-describedby={error ? "login-error" : undefined}
+            onChange={(event) => { setPassword(event.target.value); setError(""); }} />
+          <button type="button" aria-label={visible ? "隐藏密码" : "显示密码"} onClick={() => setVisible(!visible)}>
+            {visible ? <EyeOff size={18} /> : <Eye size={18} />}
+          </button>
+        </div>
+        {setup && <><label htmlFor="admin-confirm">确认密码</label>
+          <div className="token-field"><KeyRound size={18} aria-hidden="true" />
+            <input id="admin-confirm" type="password" autoComplete="new-password" required readOnly={busy} value={confirmation}
+              placeholder="再次输入密码" onChange={(event) => { setConfirmation(event.target.value); setError(""); }} />
+          </div></>}
+        {error && <p className="field-error" id="login-error" role="alert">{error}</p>}
+        <Button type="submit" disabled={!username.trim() || !password || busy} className="gate-submit">
           {busy ? <>正在验证<LoaderCircle className="motion-safe:animate-spin" size={16} /></>
-            : <>进入控制台<ArrowRight size={17} /></>}
+            : <>{setup ? "创建管理员并进入" : "登录控制台"}<ArrowRight size={17} /></>}
         </Button>
       </form>
     </GateCard>
@@ -304,7 +322,7 @@ export function App() {
     setAccountId(id);
   }, []);
   const [info, setInfo] = useState<Health>();
-  const [token, setToken] = useState<string | null>(null);
+  const [auth, setAuth] = useState<ConsoleSession>();
   const [bootError, setBootError] = useState("");
   const [signInError, setSignInError] = useState("");
   const [bootAttempt, setBootAttempt] = useState(0);
@@ -315,25 +333,12 @@ export function App() {
     setBootError("");
     void (async () => {
       try {
-        const result = await health(signal);
+        storageRemove("localStorage", "muse_connect_admin_token");
+        const [result, current] = await Promise.all([health(signal), session(signal)]);
         if (signal.aborted) return;
         if (!result.ok) throw new ApiError(503, "MuseConnect 服务尚未就绪。");
-        const saved = result.auth_required ? storageGet("localStorage", TOKEN_KEY) : null;
-        let verified: string | null = result.auth_required ? null : "";
-        if (saved) {
-          try {
-            if (!(await verify(saved, signal)).ok) throw new ApiError(401, "管理员 Token 无效。");
-            verified = saved;
-          } catch (error) {
-            if (signal.aborted) return;
-            if (!(error instanceof ApiError) || error.status !== 401) throw error;
-            storageRemove("localStorage", TOKEN_KEY);
-            setSignInError("已保存的 Token 已失效，请重新登录。");
-          }
-        }
-        if (signal.aborted) return;
         setInfo(result);
-        setToken(verified);
+        setAuth(current);
       } catch (error) {
         if (!signal.aborted) setBootError(errorText(error, "检查服务状态失败。"));
       }
@@ -341,43 +346,37 @@ export function App() {
     return () => controller.abort();
   }, [bootAttempt]);
 
-  const signIn = (verified: string) => {
-    storageSet("localStorage", TOKEN_KEY, verified);
+  const signIn = () => {
     setSignInError("");
-    setToken(verified);
+    setAuth({ authenticated: true, mode: "login" });
   };
-  const logout = useCallback(() => {
+  const signOut = useCallback(() => {
     drafts.current.clear();
     storageRemove("sessionStorage", ACCOUNT_KEY);
     setAccountId(PRIMARY_ACCOUNT);
-    storageRemove("localStorage", TOKEN_KEY);
     setSignInError("");
-    setToken(null);
+    setAuth({ authenticated: false, mode: "login" });
   }, []);
   const expire = useCallback(() => {
-    drafts.current.clear();
-    storageRemove("sessionStorage", ACCOUNT_KEY);
-    setAccountId(PRIMARY_ACCOUNT);
-    storageRemove("localStorage", TOKEN_KEY);
-    setSignInError("管理员 Token 已失效，请重新登录。");
-    setToken(null);
-  }, []);
+    signOut();
+    setSignInError("登录已过期，请重新登录。");
+  }, [signOut]);
 
   return (
     <LocaleProvider locale="zh-CN" messages={zhMessages}>
     <MotionConfig reducedMotion="user">
-      {!info ? (
+      {!info || !auth ? (
         <GateCard>
           {bootError ? <>
             <Trouble>{bootError}</Trouble>
             <Button variant="outline" onClick={() => setBootAttempt((count) => count + 1)}><RefreshCw size={16} />重试</Button>
           </> : <Busy>正在检查服务状态</Busy>}
         </GateCard>
-      ) : token === null ? (
-        <SignIn onSignIn={signIn} initialError={signInError} />
+      ) : !auth.authenticated ? (
+        <SignIn mode={auth.mode} onSignIn={signIn} initialError={signInError} />
       ) : (
         <Console key={accountId} accountId={accountId} selectAccount={selectAccount} drafts={drafts.current}
-          healthInfo={info} token={token} onLogout={logout} onExpired={expire} appearance={appearance} />
+          healthInfo={info} onLogout={signOut} onExpired={expire} appearance={appearance} />
       )}
     </MotionConfig>
     </LocaleProvider>

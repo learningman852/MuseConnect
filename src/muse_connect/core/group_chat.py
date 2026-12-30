@@ -17,7 +17,8 @@ import aiosqlite
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 
-from muse_connect.core.push import make_route_id, normalize_push_route
+from muse_connect.core.extras import apply_bot_config
+from muse_connect.core.push import normalize_push_route
 from muse_connect.models import Attachment, ChannelType, ChatScope, InboundMessage, utc_now
 
 if TYPE_CHECKING:
@@ -62,6 +63,7 @@ class GroupMember(MemberSettings):
 
 class OutputSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    account_id: Name | None = None
     channel: ChannelType
     scope: ChatScope = ChatScope.PRIVATE
     chat_id: Name
@@ -232,7 +234,8 @@ class GroupChatManager:
     async def account_in_use(self, account_id: str) -> bool:
         async with self.store.transaction() as db:
             return bool(
-                await _one(db, "SELECT 1 FROM group_members WHERE account_id=?", account_id)
+                await _one(db, "SELECT 1 FROM group_members WHERE account_id=? UNION ALL "
+                           "SELECT 1 FROM group_output_bindings WHERE account_id=?", account_id, account_id)
             )
 
     def _idle(self, group_id: str) -> None:
@@ -394,6 +397,7 @@ class GroupChatManager:
     async def save_output(
         self, group_id: str, data: dict, binding_id: str | None = None
     ) -> tuple[GroupOutputBinding, GroupChat]:
+        known = await self.accounts._records()
         async with self.store.transaction() as db:
             self._idle(group_id)
             group = await self._group(db, group_id)
@@ -401,7 +405,15 @@ class GroupChatManager:
             if current:
                 data = current.model_dump(include=set(OutputSettings.model_fields)) | data
             try:
+                if data.get("account_id") is not None and not isinstance(data["account_id"], str):
+                    raise ValueError("Bot 账号无效。")
                 route = normalize_push_route(data)
+                if route.account_id and route.channel != ChannelType.TELEGRAM:
+                    raise ValueError("仅 Telegram 支持指定 Bot 账号。")
+                if route.channel == ChannelType.TELEGRAM and (route.account_id or self.service.settings.telegram_account_bots.strip()):
+                    owner = route.account_id or "default"
+                    if owner not in known or owner not in self.service.settings.telegram_bots():
+                        raise ValueError("请先为该账号绑定 Telegram Bot。")
                 # Candidate payloads may carry route_id or source. Always derive route_id from the target.
                 data = {k: v for k, v in data.items() if k not in {"route_id", "source"}}
                 settings = OutputSettings.model_validate(
@@ -512,6 +524,7 @@ class GroupChatManager:
         source: GroupOutputBinding | None = None,
         sender_id: str = "",
         sender_name: str = "用户",
+        expected_revision: str | None = None,
     ) -> dict:
         if not text.strip() and not attachments:
             raise HTTPException(400, "请输入消息或添加附件。")
@@ -520,6 +533,8 @@ class GroupChatManager:
             group = await self._group(db, group_id)
             if group.archived:
                 raise HTTPException(409, "请先恢复已归档的群聊。")
+            if expected_revision is not None and group.updated_at != expected_revision:
+                raise HTTPException(409, "群聊已更新，请重新确认。")
             if source and source not in group.outputs:
                 raise HTTPException(409, "输出绑定已更改。")
             mentions = self._mentions(group, text, mentioned_member_ids or [])
@@ -744,6 +759,7 @@ class GroupChatManager:
                 text,
                 attachments if output.include_attachments else None,
                 thread_id=output.thread_id,
+                account_id=output.account_id,
             )
         except Exception as exc:
             from muse_connect.channels.onebot_v11 import OneBotActionError
@@ -833,19 +849,23 @@ class GroupChatManager:
         return {"ok": bool(results) and all(r.ok for r in results), "deliveries": results}
 
     async def handle_inbound(self, message: InboundMessage) -> bool:
+        if self.accounts.unknown_bot(message):
+            return False
         text = message.text.strip()
         if text.startswith("/") or not (text or message.attachments):
             return False
         is_group = message.scope == ChatScope.GROUP
-        admins, users, groups = self.service.router._allowlists(message.channel)
+        if message.channel == ChannelType.TELEGRAM and message.account_id:
+            settings = apply_bot_config(self.service.settings, message.account_id)
+            admins, users, groups = settings.telegram_admins, settings.telegram_users, settings.telegram_groups
+        else:
+            admins, users, groups = self.service.router._allowlists(message.channel)
         if is_group:
             if message.chat_id not in groups:
                 return False
         elif message.user_id not in users and message.user_id not in admins:
             return False
-        route = make_route_id(
-            message.channel, message.scope, message.chat_id, message.thread_id if is_group else None
-        )
+        route = self.service.router._conversation_key(message)
         async with self.store.transaction() as db:
             row = await _one(
                 db,
@@ -864,8 +884,7 @@ class GroupChatManager:
         if not (text or message.attachments):
             return False
         if message.message_id and not await self.store.mark_event_handled(
-            f"group_in:{message.channel.value}:{message.chat_id}:"
-            f"{message.thread_id or ''}:{message.message_id}",
+            f"group_in:{route}:{message.message_id}",
             "group_chat",
         ):
             return True

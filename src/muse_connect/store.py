@@ -156,7 +156,7 @@ CREATE TABLE IF NOT EXISTS push_outbox (
 CREATE INDEX IF NOT EXISTS idx_push_outbox_due ON push_outbox(state, next_at);
 """
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 _ACTIVITY_LIMIT = 1000
 _ACTIVITY_PRUNE_BATCH = 64
 _MIGRATION_INDEXES = {
@@ -195,10 +195,17 @@ class StateStore:
                 "PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;"
             )
         await self._conn.execute("PRAGMA foreign_keys=ON")
-        await self._conn.executescript(SCHEMA_SQL)
-        await self._migrate_outbox_columns()
-        await self._migrate()
-        await self._conn.commit()
+        try:
+            await self._conn.executescript("BEGIN IMMEDIATE;\n" + SCHEMA_SQL)
+            await self._migrate_outbox_columns()
+            await self._migrate()
+            await self._conn.commit()
+        except BaseException:
+            try:
+                await self.conn.rollback()
+            finally:
+                await self.close()
+            raise
 
     async def _migrate_outbox_columns(self) -> None:
         cursor = await self.conn.execute("PRAGMA table_info(push_outbox)")
@@ -214,6 +221,11 @@ class StateStore:
         cursor = await self.conn.execute("PRAGMA user_version")
         row = await cursor.fetchone()
         version = int(row[0]) if row is not None else 0
+        if version > SCHEMA_VERSION:
+            raise RuntimeError("数据库版本高于当前程序，请使用匹配版本或恢复升级前快照。")
+        columns = await self.conn.execute_fetchall("PRAGMA table_info(group_output_bindings)")
+        if not any(column[1].lower() == "account_id" for column in columns):
+            await self.conn.execute("ALTER TABLE group_output_bindings ADD COLUMN account_id TEXT")
         while version < SCHEMA_VERSION:
             target = version + 1
             for statement in _MIGRATION_INDEXES.get(target, ()):

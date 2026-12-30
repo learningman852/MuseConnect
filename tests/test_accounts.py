@@ -138,6 +138,15 @@ async def test_quota_respects_muse_proxy_policy(monkeypatch):
         "http://localhost:1234",
         "",
     ]
+    send.reset_mock()
+    send.side_effect = [
+        Mock(status_code=200, json=lambda: {"access_token": "quota-token"}),
+        Mock(status_code=200, json=lambda: {"usage": {"percent_used": 50}}),
+    ]
+    await quota.fetch_quota("hatch_sess=private", proxy, account_proxy="http://127.0.0.1:17901")
+    assert [call.kwargs["curl_options"][quota.CurlOpt.PROXY] for call in send.call_args_list] == [
+        "http://127.0.0.1:17901", "http://127.0.0.1:17901",
+    ]
 
 
 def test_persistent_login_identity_and_quota(tmp_path, monkeypatch):

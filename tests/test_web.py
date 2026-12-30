@@ -42,6 +42,7 @@ from tests.test_router import (
     handled,
     inbound,
     isolated_settings,
+    wait_for_sent,
 )
 
 _TOKEN = "test-admin-key"
@@ -114,6 +115,7 @@ def web(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[TestC
         try:
             yield
         finally:
+            await context.router.stop_outbox_worker()
             await context.store.close()
 
     with TestClient(create_app(context, lifespan)) as client:
@@ -208,21 +210,224 @@ def test_web_state_changes_require_json_content_type_body_limits_and_verify_rate
 
 
 @pytest.mark.parametrize("host", ["127.0.0.1", "::1", "localhost", "testclient", "192.0.2.1"])
-def test_tokenless_mode_restricts_to_loopback(tmp_path: Path, host: str) -> None:
+def test_no_implicit_console_access_even_on_loopback(tmp_path: Path, host: str) -> None:
     context = make_context(isolated_settings(tmp_path))
-    with TestClient(create_app(context), client=(host, 50000)) as client:
+    with TestClient(create_app(context), base_url="http://localhost", client=(host, 50000)) as client:
         response = client.post(
             "/api/auth/verify",
             json={"token": ""},
             headers={"X-Forwarded-For": "127.0.0.1"},
         )
         direct = client.post("/api/auth/verify", json={"token": ""})
-        assert client.get("/healthz").json()["auth_required"] is False
+        assert client.get("/healthz").json()["auth_required"] is True
+        assert client.get("/api/status").status_code == 401
+        expected = "unconfigured" if host == "192.0.2.1" else "setup"
+        assert client.get("/api/auth/session").json()["mode"] == expected
     assert response.status_code == 403 and "ADMIN_TOKEN" in response.json()["detail"]
-    if host == "192.0.2.1":
-        assert direct.status_code == 403 and "ADMIN_TOKEN" in direct.json()["detail"]
-    else:
-        assert direct.json() == {"ok": True, "auth_required": False}
+    assert direct.status_code == 403
+
+
+def test_console_setup_login_logout_and_restart(tmp_path: Path) -> None:
+    settings = isolated_settings(tmp_path)
+    headers = {"X-Muse-Console": "1"}
+    credentials = {"username": "管理员", "password": "test-only long password"}
+    setup = {**credentials, "setup": True}
+    login = "/api/auth/login"
+    with TestClient(create_app(make_context(settings)), base_url="http://localhost", headers=headers) as client:
+        for extra in ({"X-Forwarded-For": "127.0.0.1"}, {"Host": "example.org"}, {"Origin": "https://bad.example"}):
+            assert client.post(login, json=setup, headers=extra).status_code == 403
+        assert client.post(login, json={**setup, "password": "x"}).status_code == 400
+        response = client.post(login, json=setup)
+        assert response.status_code == 200
+        assert "HttpOnly" in response.headers["set-cookie"]
+        assert "samesite=strict" in response.headers["set-cookie"].lower()
+        assert credentials["password"] not in (tmp_path / "console-admin.json").read_text()
+        assert client.post(login, json=setup).status_code == 403
+        assert client.get("/api/auth/session").json() == {"authenticated": True, "mode": "login"}
+        cookie = client.cookies["muse_console"]
+        assert client.post("/api/auth/logout").is_success
+        client.cookies.set("muse_console", cookie)
+        assert not client.get("/api/auth/session").json()["authenticated"]
+        assert client.get("/api/status").status_code == 401
+    with TestClient(create_app(make_context(settings)), headers=headers) as client:
+        for invalid in ({"username": "other"}, {"password": "wrong"}):
+            result = client.post(login, json={**credentials, **invalid})
+            assert result.status_code == 401 and credentials["password"] not in result.text
+        assert client.post(login, json=credentials).is_success
+        assert client.post("/api/auth/stream-ticket", json={}).is_success
+
+
+def test_console_remote_login_and_csrf(tmp_path: Path) -> None:
+    credentials = {"username": "operator", "password": "test-only long password"}
+    headers = {"X-Muse-Console": "1"}
+    remote = {"base_url": "https://console.example", "client": ("192.0.2.10", 1234)}
+    settings = isolated_settings(tmp_path, ADMIN_TOKEN="change-me-to-a-strong-random-token")
+    with TestClient(create_app(make_context(settings)), **remote) as client:
+        assert client.post("/api/auth/login", json={**credentials, "setup": True}, headers=headers).status_code == 403
+        assert client.get("/api/status", headers={"Authorization": "Bearer change-me-to-a-strong-random-token"}).status_code == 401
+    settings = isolated_settings(tmp_path, ADMIN_USERNAME="operator", ADMIN_PASSWORD=credentials["password"])
+    with TestClient(main.build_runtime(settings), **remote) as client:
+        assert client.post("/api/auth/login", json=credentials).status_code == 403
+        response = client.post("/api/auth/login", json=credentials, headers=headers)
+        assert response.is_success and "Secure" in response.headers["set-cookie"]
+        assert client.get("/api/status").is_success
+        assert client.get("/api/compat/status").is_success
+        assert client.get("/v1/models").status_code == 403
+        assert client.post("/api/auth/stream-ticket", json={}).status_code == 403
+        assert client.post("/api/auth/logout", headers={**headers, "Origin": "https://bad.example"}).status_code == 403
+        assert client.post("/api/auth/logout", headers=headers).is_success
+        assert client.get("/api/status").status_code == 401
+
+
+async def test_console_stream_stops_after_logout(tmp_path: Path) -> None:
+    from fastapi import Request, Response
+
+    auth = web_app.ConsoleAuth(isolated_settings(tmp_path))
+    cookie = f"muse_console={auth.sessions.issue(scope='console')}"
+    request = Request({"type": "http", "headers": [(b"cookie", cookie.encode())]})
+    request.state.console_auth = auth
+
+    async def events():
+        yield "before"
+        yield "after"
+
+    stream = web_app.session_stream(request, events())
+    assert await anext(stream) == "before"
+    auth.logout(request, Response())
+    assert await anext(stream, None) is None
+
+
+def test_console_session_expiry_and_rate_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    now = [0.0]
+    original = web_app.StreamTicketStore.__init__
+
+    def init(store, **kwargs):
+        original(store, **kwargs, clock=lambda: now[0])
+
+    monkeypatch.setattr(web_app.StreamTicketStore, "__init__", init)
+    app = create_app(make_context(isolated_settings(tmp_path)))
+    with TestClient(app, base_url="http://localhost", headers={"X-Muse-Console": "1"}) as browser:
+        payload = {"username": "test", "password": "only for testing", "setup": True}
+        assert browser.post("/api/auth/login", json=payload).is_success
+        now[0] += 12 * 3600
+        assert not browser.get("/api/auth/session").json()["authenticated"]
+        for _ in range(10):
+            assert browser.post("/api/auth/login", json={}).status_code == 400
+        assert browser.post("/api/auth/login", json=payload).status_code == 429
+
+
+def test_single_explicit_bot_uses_its_binding(tmp_path: Path) -> None:
+    settings = isolated_settings(
+        tmp_path, TELEGRAM_ENABLED=True, TELEGRAM_ACCOUNT_BOTS="default=explicit-bot",
+        TELEGRAM_BOT_TOKEN="legacy-bot",
+    )
+    app = main.build_runtime(settings)
+    channels = app.state.context.channels
+    worker = channels.get(ChannelType.TELEGRAM, "default")
+    assert worker.account_id == "default" and worker._bot_token == "explicit-bot"
+    assert not app.state.accounts._owns_channel("other", ChannelType.TELEGRAM)
+
+
+def test_account_connections_are_scoped_and_redacted(tmp_path: Path, monkeypatch) -> None:
+    from unittest.mock import AsyncMock
+
+    from muse_connect.channels.telegram import TelegramAdapter
+
+    settings = isolated_settings(tmp_path, ADMIN_TOKEN=_TOKEN)
+    token = "123456:" + "a" * 32
+    monkeypatch.setattr(TelegramAdapter, "_api", AsyncMock(return_value={"username": "demo_bot"}))
+    with TestClient(main.build_runtime(settings), headers=_HEADERS) as client:
+        account = client.post("/api/accounts", json={"label": "B", "cookie": "demo-user-b"}).json()["id"]
+        saved = client.put(f"/api/accounts/{account}/telegram-bot", json={"bot_token": token})
+        assert saved.is_success and token not in saved.text
+        response = client.get("/api/account-connections")
+        assert response.is_success and token not in response.text
+        assert {bot["account_id"]: bot["configured"] for bot in response.json()["bots"]} == {
+            "default": False, account: True,
+        }
+        assert client.put("/api/accounts/default/telegram-bot", json={"bot_token": token}).status_code == 400
+        assert client.put("/api/proxy/pool/missing", json={"mode": "auto"}).status_code == 404
+
+
+def test_account_batch_subscription_and_watchdog(tmp_path: Path, monkeypatch) -> None:
+    from unittest.mock import AsyncMock
+
+    from muse_connect import account_proxy
+    from tests.test_account_proxy import MOCK_YAML, FakeProc
+
+    settings = isolated_settings(tmp_path, ADMIN_TOKEN=_TOKEN)
+    app = main.build_runtime(settings)
+    manager = app.state.accounts.account_proxy
+    starts = []
+    monkeypatch.setattr(manager, "_runner", lambda *args, **kwargs: starts.append(1) or FakeProc())
+    with TestClient(app, headers=_HEADERS) as client:
+        def view():
+            return client.get("/api/account-connections").json()
+
+        assert not view()["watchdog"]["enabled"]
+        assert view()["watchdog"]["external"]
+        assert client.put("/api/watchdog", json={"enabled": True, "recover": True}).status_code == 409
+        assert client.put("/api/watchdog", json={"enabled": "yes"}).status_code == 400
+        assert client.put("/api/watchdog", json={"enabled": True, "recover": False}).is_success
+        assert client.post("/api/watchdog/check", json={}).json()["checked_at"]
+        path = "/api/account-group"
+        assert client.put(path, json={"ids": ["default"], "group": "工作"}).is_success
+        assert client.put(path, json={"ids": ["default", "missing"], "group": "其他"}).status_code == 404
+        assert client.put(path, json={"ids": ["default"], "group": "\n"}).status_code == 400
+        assert client.get("/api/accounts").json()["accounts"][0]["group"] == "工作"
+        assert client.put(path, json={"ids": ["default"], "group": ""}).is_success
+        account = client.post("/api/accounts", json={"label": "B", "cookie": "demo-user-b"}).json()["id"]
+        for ids in ([], ["missing"], [account, account], [{}]):
+            assert client.post("/api/account-batch", json={"ids": ids, "action": "verify"}).status_code == 400
+        for action in ("quota", "verify"):
+            result = client.post("/api/account-batch", json={"ids": [account], "action": action})
+            assert result.json()["results"] == [{"id": account, "error": ""}]
+        verify = AsyncMock(side_effect=[RuntimeError("private detail"), None])
+        monkeypatch.setattr(app.state.accounts, "verify", verify)
+        batch = client.post("/api/account-batch", json={"ids": [account, "default"], "action": "verify"})
+        assert "private" not in batch.text and [bool(row["error"]) for row in batch.json()["results"]] == [True, False]
+        url = "https://example.invalid/path?token=private-source"
+        path = "/api/proxy/subscription"
+        assert client.put(path, json={"url": "http://localhost/"}).status_code == 400
+        download = AsyncMock(return_value=MOCK_YAML)
+        monkeypatch.setattr(account_proxy, "_download_subscription", download)
+        saved = client.put(path, json={"url": url})
+        assert saved.is_success and "private-source" not in saved.text
+        assert view()["source"] == "console" and "private-source" not in str(view())
+        assert b"private-source" not in manager._override.read_bytes()
+        assert manager._saved_source()["url"] == url
+        bindings = {"default": "日本东京 01", account: "美国洛杉矶 01"}
+        for invalid in ({}, {"missing": "日本东京 01"}, {**bindings, account: "missing"}):
+            assert client.post("/api/proxy/bindings", json={"bindings": invalid}).status_code == 400
+        assert not starts
+        assert client.post("/api/proxy/bindings", json={"bindings": bindings}).is_success
+        assert len(starts) == 1 and manager.bindings == bindings
+        download.return_value = MOCK_YAML.replace("日本东京 01", "another")
+        assert client.put(path, json={"url": url + "2"}).status_code == 400
+        assert manager._saved_source()["url"] == url and len(starts) == 1
+        assert manager.proxy_url_for_account("default")
+        assert view()["watchdog"]["enabled"]
+
+
+def test_account_node_missing_binary_restores_binding(tmp_path: Path, monkeypatch) -> None:
+    from tests.test_account_proxy import MOCK_YAML
+
+    source = tmp_path / "nodes.yaml"
+    source.write_text(MOCK_YAML, encoding="utf-8")
+    settings = isolated_settings(tmp_path, ADMIN_TOKEN=_TOKEN, AIRPORT_SUBSCRIPTION_FILE=str(source))
+    app = main.build_runtime(settings)
+
+    def unavailable(*args, **kwargs):
+        raise FileNotFoundError("private binary path")
+
+    monkeypatch.setattr(app.state.accounts.account_proxy, "_runner", unavailable)
+    with TestClient(app, headers=_HEADERS) as client:
+        assert client.post("/api/proxy/accounts/refresh").is_success
+        view = client.get("/api/account-connections").json()
+        node = next(item["name"] for item in view["nodes"] if item["usable"])
+        failed = client.put("/api/proxy/pool/default", json={"node": node, "manual": True})
+        assert failed.status_code == 400 and "private" not in failed.text
+        assert not client.get("/api/account-connections").json()["pools"]
 
 
 def test_status_reports_live_config_pending_approvals_and_bindings(
@@ -436,12 +641,10 @@ def test_chat_send_json_and_main_chat_dedup(web: tuple[TestClient, AppContext]) 
     client.post(
         "/api/mock/trigger", headers=_HEADERS, json={"kind": "proactive", "text": "计划提醒"}
     )
-    pushes = [
-        event
-        for event in client.get("/api/activities", headers=_HEADERS).json()["activities"]
-        if event["kind"] == "push"
+    client.portal.call(wait_for_sent, context.store, 2)
+    assert [(item.chat_id, item.text) for item in context.channels.get(ChannelType.QQ).sent] == [
+        ("10", "计划提醒"), ("11", "计划提醒"),
     ]
-    assert [event["detail"] for event in pushes] == ["计划提醒"]
 
 
 def test_chat_send_multipart_saves_multiple_files_and_serves_them(
@@ -726,7 +929,8 @@ def test_runtime_wires_and_stops_services_with_fake_modules(
     app = main.build_runtime(settings)
     context = app.state.context
     with TestClient(app) as client:
-        assert calls == ["muse.start", "qq.start", "telegram.start", "watcher.start"]
+        assert calls[0] == "watcher.start"
+        assert sorted(calls[1:]) == ["muse.start", "qq.start", "telegram.start"]
         assert context.watcher.poll_interval == 7
         assert context.onebot_adapter is context.channels.get(ChannelType.QQ)
         assert context.onebot_adapter.proxy_manager is context.proxy_manager

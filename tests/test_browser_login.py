@@ -421,16 +421,15 @@ def test_proxy_only_and_credentialed_proxies_do_not_fall_back_to_direct(tmp_path
         assert "private" not in error.value.detail
 
 
-@pytest.mark.parametrize(
-    "mode,installed", [("off", True), ("docker", True), ("embedded", True), ("chrome", False)]
-)
-def test_unavailable_login_preserves_the_legacy_console(tmp_path, monkeypatch, mode, installed):
-    cfg = isolated_settings(tmp_path, MUSE_CONNECT_MOCK=False, ADMIN_TOKEN="")
+@pytest.mark.parametrize("mode,installed", [("off", True), ("docker", False), ("embedded", False), ("chrome", False)])
+def test_unavailable_muse_login_preserves_password_console(tmp_path, monkeypatch, mode, installed):
+    cfg = isolated_settings(tmp_path, MUSE_CONNECT_MOCK=False, ADMIN_TOKEN="", ADMIN_PASSWORD="console test password")
     monkeypatch.setenv("MUSE_BROWSER_LOGIN", mode)
     monkeypatch.setattr(browser_login, "find_spec", lambda _: installed)
     with TestClient(
-        build_runtime(cfg), base_url=LOCAL, headers={"Origin": LOCAL}, client=("127.0.0.1", 7000)
+        build_runtime(cfg), base_url=LOCAL, headers={"Origin": LOCAL, "X-Muse-Console": "1"}, client=("127.0.0.1", 7000)
     ) as client:
+        assert client.post("/api/auth/login", json={"username": "admin", "password": "console test password"}).is_success
         assert client.get(ROOT).json()["mode"] == "off"
         assert client.post(ROOT + "/start", json={"target": None}).status_code == 503
         assert client.get("/api/accounts").status_code == 200

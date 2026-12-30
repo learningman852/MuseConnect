@@ -317,12 +317,18 @@ async def harness(tmp_path: Path) -> AsyncIterator[Harness]:
     qq, telegram = FakeChannel(ChannelType.QQ), FakeChannel(ChannelType.TELEGRAM)
     for adapter in (qq, telegram):
         registry.register(adapter)
+    router = MessageRouter(settings, muse, store, registry)
     try:
-        yield Harness(
-            settings, store, muse, MessageRouter(settings, muse, store, registry), qq, telegram
-        )
+        yield Harness(settings, store, muse, router, qq, telegram)
     finally:
+        await router.stop_outbox_worker()
         await store.close()
+
+
+async def wait_for_sent(store: StateStore, count: int, account_id: str = "default") -> None:
+    async with asyncio.timeout(3):
+        while (await store.outbox_health(account_id=account_id))["sent"] < count:
+            await asyncio.sleep(0.01)
 
 
 def inbound(text: str, **overrides: Any) -> InboundMessage:
@@ -721,6 +727,7 @@ async def test_push_respects_targets_but_approvals_and_auth_alert_all_online_adm
     harness: Harness,
 ) -> None:
     await harness.router.handle_proactive_message(MuseMessage(seq=33, text="定时提醒"))
+    await wait_for_sent(harness.store, 2)
     assert [(item.chat_id, item.text) for item in harness.qq.sent] == [
         ("10", "定时提醒"),
         ("11", "定时提醒"),
@@ -736,12 +743,13 @@ async def test_push_respects_targets_but_approvals_and_auth_alert_all_online_adm
     assert "Web 控制台" in harness.qq.sent[-1].text
     assert "Cookie" in harness.telegram.sent[-1].text
     assert [(event.kind, event.level) for event in await harness.store.list_activities()] == [
-        ("push", "info"),
         ("approval", "info"),
         ("auth", "error"),
     ]
     harness.qq.connected = False
     await harness.router.handle_proactive_message(MuseMessage(text="频道离线时的提醒"))
+    health = await harness.store.outbox_health(account_id="default")
+    assert health["pending"] + health["sending"] == 2
     assert harness.qq.sent[-1].text != "频道离线时的提醒"
 
 

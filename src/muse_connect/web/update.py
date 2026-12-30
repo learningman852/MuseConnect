@@ -6,12 +6,13 @@ import asyncio
 from collections.abc import AsyncIterator, Callable
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from muse_connect.core.updater import OnlineUpdateManager, UpdateBusyError, UpdateChecker
 from muse_connect.models import UpdateChannel
+from muse_connect.web.auth import session_stream
 
 _HEARTBEAT_SECONDS = 15.0
 
@@ -84,9 +85,9 @@ def create_update_router(
         return status.model_dump(mode="json")
 
     @router.get("/update/events", dependencies=stream_admin)
-    async def update_events() -> StreamingResponse:
+    async def update_events(request: Request) -> StreamingResponse:
         return StreamingResponse(
-            _update_events(update_manager),
+            session_stream(request, _update_events(update_manager)),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",

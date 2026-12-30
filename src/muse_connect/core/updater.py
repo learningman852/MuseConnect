@@ -32,7 +32,7 @@ import httpx
 
 from muse_connect import __version__
 from muse_connect.channels.base import ChannelRegistry
-from muse_connect.config import Settings
+from muse_connect.config import FORK_REPO, Settings
 from muse_connect.models import (
     AboutInfo,
     BackupInfo,
@@ -56,9 +56,9 @@ _LOG = logging.getLogger(__name__)
 
 _DEPLOY_MODES = ("docker", "git_source", "pip")
 _UPGRADE_COMMANDS: dict[DeployMode, str] = {
-    "docker": "docker compose pull && docker compose up -d",
-    "git_source": "git pull origin main && uv sync && cd web && npm ci && npm run build",
-    "pip": "pip install -U muse-connect",
+    "docker": f"git pull --ff-only https://github.com/{FORK_REPO}.git main && docker compose up -d --build",
+    "git_source": f"git pull --ff-only https://github.com/{FORK_REPO}.git main && uv sync --frozen && cd web && npm ci && npm run build",
+    "pip": f"pip install -U git+https://github.com/{FORK_REPO}.git@main",
 }
 _ACTIVE_STATES = {"preflight", "backing_up", "triggering"}
 _BACKUP_SUFFIXES = (".db-wal", ".db-shm", ".db", ".dbtmp", ".tmp")
@@ -69,9 +69,10 @@ _MAX_ARCHIVE_BYTES = 100 * 1024 * 1024
 _MAX_ARCHIVE_FILES = 4000
 _MAX_STATIC_FILES = 4000
 _RESTORE_TREES = ("muse-cli", "profiles", "acp_sessions", "compat_files")
-_RESTORE_FILES = ("acp_threads.json", ".env")
+_ACCOUNT_PROXY_FILES = ("account-proxy/pools.json", "account-proxy/source.enc")
+_RESTORE_FILES = ("acp_threads.json", "console-admin.json", ".env", *_ACCOUNT_PROXY_FILES)
 _SENSITIVE_RESTORE_FILES = frozenset(
-    {".env", "muse-cli/cookies.txt", "muse-cli/profiles.key"}
+    {".env", "console-admin.json", "muse-cli/cookies.txt", "muse-cli/profiles.key", *_ACCOUNT_PROXY_FILES}
 )
 _SELF_UPDATE_CMD_TIMEOUT = 300.0
 _CREDENTIAL_URL_RE = re.compile(r"(https?|socks5h?)://[^@\s/]+@", re.IGNORECASE)
@@ -205,6 +206,8 @@ def detect_update_strategy(
     settings: Settings, deploy_mode: DeployMode | None = None
 ) -> UpdateStrategy:
     """Return the active one-click update strategy for this installation."""
+    if settings.update_check_repo != FORK_REPO:
+        return "manual"
     if settings.update_webhook_url.strip():
         return "webhook"
     mode = deploy_mode or detect_deploy_mode()
@@ -583,8 +586,6 @@ class BackupManager:
         archive: zipfile.ZipFile,
         root: Path,
         prefix: str,
-        *,
-        skip_names: frozenset[str] = frozenset(),
     ) -> None:
         if not root.is_dir():
             return
@@ -597,8 +598,7 @@ class BackupManager:
             base = Path(dirpath)
             for filename in sorted(filenames):
                 if (
-                    filename in skip_names
-                    or filename.endswith(_BACKUP_SUFFIXES)
+                    filename.endswith(_BACKUP_SUFFIXES)
                     or filename.startswith(".hotcopy-")
                 ):
                     continue
@@ -607,6 +607,39 @@ class BackupManager:
                     archive.write(path, (Path(prefix) / path.relative_to(root)).as_posix())
                 except OSError:
                     continue
+
+    _SAFE_OPTIONS = {"telegram_sync_commands", "telegram_reactions_enabled"}
+
+    @staticmethod
+    def _runtime_options(database: sqlite3.Connection) -> dict[str, Any]:
+        if not database.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='kv_state'").fetchone():
+            return {}
+        row = database.execute("SELECT value FROM kv_state WHERE key='system:runtime_settings'").fetchone()
+        options = json.loads(row[0]) if row else {}
+        if not isinstance(options, dict):
+            raise ValueError("运行配置损坏，请先检查数据库。")
+        return options
+
+    def _safe_options(self) -> dict[str, bool]:
+        path = self._settings.db_path
+        if not path.is_file():
+            return {}
+        with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as database:
+            options = self._runtime_options(database)
+        return {key: value for key, value in options.items() if key in self._SAFE_OPTIONS and type(value) is bool}
+
+    def _merge_options(self, options: dict[str, bool]) -> int:
+        if not options:
+            return 0
+        with contextlib.closing(sqlite3.connect(self._settings.db_path.as_uri() + "?mode=rw", uri=True)) as database:
+            with database:
+                database.execute("BEGIN IMMEDIATE")
+                merged = self._runtime_options(database) | options
+                database.execute(
+                    "INSERT OR REPLACE INTO kv_state(key,value,updated_at) VALUES('system:runtime_settings',?,?)",
+                    (json.dumps(merged, ensure_ascii=False), utc_now().isoformat()),
+                )
+        return 1
 
     def create_backup(self, note: str = "", *, include_secrets: bool = True) -> BackupInfo:
         return self._create_backup(note, include_secrets=include_secrets)
@@ -630,6 +663,8 @@ class BackupManager:
         )
         target = backups_dir / filename
         partial = backups_dir / f".{filename}.part"
+        if not include_secrets:
+            note = ""
         manifest = {
             "backup_id": filename,
             "version": __version__,
@@ -637,30 +672,31 @@ class BackupManager:
             "note": note,
             "deploy_mode": detect_deploy_mode(),
             "include_secrets": include_secrets,
+            "format": "full" if include_secrets else "preferences-v1",
         }
         try:
             with zipfile.ZipFile(partial, "w", compression=zipfile.ZIP_DEFLATED) as archive:
                 archive.writestr(
                     "manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2)
                 )
-                for db_path in self._sqlite_paths():
-                    arcname = db_path.relative_to(data_dir).as_posix()
-                    with self._hot_copy(db_path) as snapshot:
-                        archive.write(snapshot, arcname)
-                skip = frozenset() if include_secrets else frozenset({"cookies.txt", "profiles.key"})
-                self._add_tree(
-                    archive, settings.muse_config_dir, "muse-cli", skip_names=skip
-                )
-                self._add_tree(archive, data_dir / "profiles", "profiles")
-                for name in ("acp_threads.json",):
-                    path = data_dir / name
-                    if path.is_file():
-                        archive.write(path, name)
-                self._add_tree(archive, data_dir / "acp_sessions", "acp_sessions")
-                self._add_tree(archive, data_dir / "compat_files", "compat_files")
-                env_file = Path.cwd() / ".env"
-                if include_secrets and env_file.is_file():
-                    archive.write(env_file, ".env")
+                if not include_secrets:
+                    archive.writestr("preferences.json", json.dumps(self._safe_options()))
+                else:
+                    for db_path in self._sqlite_paths():
+                        arcname = db_path.relative_to(data_dir).as_posix()
+                        with self._hot_copy(db_path) as snapshot:
+                            archive.write(snapshot, arcname)
+                    self._add_tree(archive, settings.muse_config_dir, "muse-cli")
+                    self._add_tree(archive, data_dir / "profiles", "profiles")
+                    for name in ("acp_threads.json", "console-admin.json", *_ACCOUNT_PROXY_FILES):
+                        path = data_dir / name
+                        if path.is_file():
+                            archive.write(path, name)
+                    self._add_tree(archive, data_dir / "acp_sessions", "acp_sessions")
+                    self._add_tree(archive, data_dir / "compat_files", "compat_files")
+                    env_file = Path.cwd() / ".env"
+                    if env_file.is_file():
+                        archive.write(env_file, ".env")
             if os.name == "posix":
                 with suppress(OSError):
                     os.chmod(partial, 0o600)
@@ -719,7 +755,7 @@ class BackupManager:
                     size_bytes=size_bytes,
                     created_at=created_at,
                     note=str(manifest.get("note") or ""),
-                    include_secrets=manifest.get("include_secrets") is not False,
+                    include_secrets=not (manifest.get("include_secrets") is False and manifest.get("format") == "preferences-v1"),
                 )
             )
         infos.sort(key=lambda item: item.created_at, reverse=True)
@@ -991,6 +1027,16 @@ class BackupManager:
             except (zipfile.BadZipFile, EOFError, OSError, ValueError, UnicodeError):
                 raise ValueError("备份归档已损坏或无法读取。") from None
             redacted = manifest.get("include_secrets") is False
+            if manifest.get("format") == "preferences-v1":
+                options = json.loads((staging / "preferences.json").read_text(encoding="utf-8"))
+                if not isinstance(options, dict) or any(
+                    key not in self._SAFE_OPTIONS or type(value) is not bool for key, value in options.items()
+                ):
+                    raise ValueError("脱敏偏好设置无效。")
+                if create_pre_snapshot:
+                    pre_backup_id = self._create_backup(note=f"pre-restore:{backup_id}", preserve=backup_id).backup_id
+                return {"ok": True, "backup_id": backup_id, "pre_backup_id": pre_backup_id,
+                        "restored_files": self._merge_options(options), "restart_required": True}
             preserve_names = (
                 frozenset({"cookies.txt", "profiles.key"})
                 if redacted
@@ -1026,7 +1072,7 @@ class BackupManager:
                     restored_targets.add(target / item.relative_to(source))
             for name in _RESTORE_FILES:
                 source = staging / name
-                if not source.is_file() or (redacted and name == ".env"):
+                if not source.is_file() or (redacted and name in _SENSITIVE_RESTORE_FILES):
                     continue
                 target = Path.cwd() / ".env" if name == ".env" else data_dir / name
                 self._replace_file(source, target)
@@ -1176,6 +1222,9 @@ class OnlineUpdateManager:
         self._status = status
         self._publish()
 
+        if self._settings.update_check_repo != FORK_REPO:
+            return self._fail(f"其他仓库仅支持检查版本。请将更新源设为 {FORK_REPO}。", status=status)
+
         if strategy == "webhook":
             webhook_url = self._settings.update_webhook_url.strip()
             if not _is_http_url(webhook_url):
@@ -1227,6 +1276,8 @@ class OnlineUpdateManager:
         if failed is not None:
             return failed
 
+        if self._settings.update_check_repo != FORK_REPO:
+            return self._fail("更新源发生变化，已停止安装。", status=status)
         status.state = "triggering"
         status.message = "正在触发在线更新。"
         self._publish()
@@ -1418,6 +1469,8 @@ class OnlineUpdateManager:
 
         status.target_version = version
         repo = self._settings.update_check_repo
+        if repo != FORK_REPO:
+            return self._fail("更新源发生变化，已停止安装。", status=status)
         root = _project_root()
         static_dir = _static_dir()
 
@@ -1426,13 +1479,13 @@ class OnlineUpdateManager:
             if not git_bin or not (root / ".git").exists():
                 return self._fail("当前目录缺少 Git 环境，无法执行自动更新。", status=status)
             code, out = await self._run_command(
-                [git_bin, "status", "--porcelain", "--untracked-files=no"], cwd=root, env=env
+                [git_bin, "status", "--porcelain"], cwd=root, env=env
             )
             if code != 0:
                 return self._fail(f"检查 Git 工作区状态失败：{out or code}", status=status)
             if out.strip():
                 return self._fail(
-                    "检测到本地源码存在未提交修改，为避免覆盖改动已中止自动更新。请先提交或暂存修改后再重试。",
+                    "检测到本地源码存在未提交修改，为避免覆盖改动已中止自动更新。请先备份并清理工作区。",
                     status=status,
                 )
         else:
@@ -1478,35 +1531,29 @@ class OnlineUpdateManager:
             raise RuntimeError("未找到 git 命令。")
         self._step(status, f"正在从远端拉取标签 {tag}。")
         code, out = await self._run_command(
-            [git_bin, "fetch", "origin", "--tags", "--force"], cwd=root, env=env
+            [git_bin, "fetch", "--no-tags", f"https://github.com/{FORK_REPO}.git", f"refs/tags/{tag}"],
+            cwd=root, env=env,
         )
         if code != 0:
             raise RuntimeError(f"git fetch 失败：{out or f'退出码 {code}'}")
-        commit_ref = f"{tag}^{{commit}}"
-        code, _ = await self._run_command(
-            [git_bin, "rev-parse", "--verify", commit_ref], cwd=root, env=env
+        code, revision = await self._run_command(
+            [git_bin, "rev-parse", "--verify", "FETCH_HEAD^{commit}"], cwd=root, env=env
         )
-        if code != 0:
-            code, out = await self._run_command(
-                [git_bin, "fetch", "origin", "tag", tag, "--no-tags"], cwd=root, env=env
-            )
-            if code != 0:
-                raise RuntimeError(f"未找到发布标签 {tag}：{out or f'退出码 {code}'}")
+        commit_ref = revision.strip()
+        if code != 0 or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit_ref):
+            raise RuntimeError(f"未找到发布标签 {tag} 对应的提交。")
         branch_code, branch_out = await self._run_command(
             [git_bin, "symbolic-ref", "--quiet", "--short", "HEAD"], cwd=root, env=env
         )
         anc_code, _ = await self._run_command(
             [git_bin, "merge-base", "--is-ancestor", "HEAD", commit_ref], cwd=root, env=env
         )
-        self._step(status, f"正在切换源码至 {tag}。")
-        if branch_code == 0 and branch_out.strip() and anc_code == 0:
-            code, out = await self._run_command(
-                [git_bin, "merge", "--ff-only", commit_ref], cwd=root, env=env
-            )
-        else:
-            code, out = await self._run_command(
-                [git_bin, "checkout", "--detach", commit_ref], cwd=root, env=env
-            )
+        if branch_code != 0 or not branch_out.strip() or anc_code != 0:
+            raise RuntimeError("当前不在分支上或版本已分叉，无法快进。请手动合并，已保留本地源码。")
+        self._step(status, f"正在快进至 {tag}。")
+        code, out = await self._run_command(
+            [git_bin, "merge", "--ff-only", commit_ref], cwd=root, env=env
+        )
         if code != 0:
             raise RuntimeError(f"切换版本 {tag} 失败：{out or f'退出码 {code}'}")
 

@@ -16,6 +16,8 @@ src/muse_connect/web/static/
 # Local secrets & runtime state
 .env
 data/
+muse-stage-*/
+.nas-upgrade.lock
 *.db
 *.sqlite3
 cookies.txt

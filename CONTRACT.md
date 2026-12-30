@@ -88,7 +88,15 @@ All 4 parallel Codex agents MUST adhere strictly to this contract and ONLY creat
 
 ### Authentication
 - Header: `Authorization: Bearer <ADMIN_TOKEN>` (also accept `?token=<ADMIN_TOKEN>` ONLY for `GET /api/events` SSE and `GET /api/media/{filename}` because browser `EventSource` / `<img>` cannot easily set custom headers).
-- If `ADMIN_TOKEN` is empty, backend allows only localhost (`127.0.0.1` / `::1` / `testclient`) and reports `auth_required: false`.
+- The console always requires authentication, even on localhost. `GET /api/auth/session` returns `{authenticated, mode}` (`setup`, `unconfigured` or `login`). Only direct loopback requests can initialize an unconfigured account.
+- `POST /api/auth/login` accepts JSON `{username, password, setup?: boolean}` and sets a 12-hour HttpOnly, SameSite=Strict cookie. `POST /api/auth/logout` revokes it. Send `X-Muse-Console: 1` for login, logout and all cookie-authenticated writes from the same origin. No API token is needed for browser login.
+- `GET /api/account-connections` returns account-scoped Telegram status, sanitized proxy pools/nodes, quality, subscription source type and watchdog state. It never returns subscription addresses or bot credentials.
+- `PUT /api/account-group` accepts `{ids, group}` (1–50 accounts, up to 24 printable characters; empty clears). `GET /api/accounts` includes `group` on each account.
+- `GET /api/telegram-control` returns `{config, bots, bindings, connected, watchdog}`. `PUT` replaces the global management configuration `{bot, admin, alerts, pool, minimum}`. `bot` is the account ID; `admin` is a positive Telegram user ID string allowed globally and by the Bot. An empty object disables management. `pool` is an explicit list of up to 50 accounts and `minimum` is the minimum weekly percentage remaining (1–100, default 10). `POST /api/telegram-control/test` sends only to the saved private destination.
+- `/api/push/config`, `/api/push/send`, and `/api/push/poll-now` use the selected `X-Muse-Account` workspace. Telegram group output bindings support an optional `account_id` alongside `chat_id` and `thread_id`.
+- `POST /api/account-batch` accepts `ids` (1–50 distinct known IDs) and `action` (`verify` or `quota`); results report an error per account, empty on success.
+- `PUT /api/proxy/subscription` accepts `url` or `reset: true`. `POST /api/proxy/bindings` accepts a `bindings` map of account IDs to node names. See `PROXY.md` for policy and probes.
+- `PUT /api/watchdog` accepts booleans `enabled` and `recover`. `POST /api/watchdog/check` reads current state without switching nodes.
 - `GET /healthz` (unauthenticated):
   ```json
   { "ok": true, "version": "0.1.0", "mock_mode": false, "auth_required": true }

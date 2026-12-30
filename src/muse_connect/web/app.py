@@ -34,7 +34,7 @@ from pydantic import BaseModel, Field, ValidationError
 from starlette.datastructures import UploadFile
 
 from muse_connect import __version__
-from muse_connect.account_proxy import AccountProxyManager
+from muse_connect.account_proxy import AccountProxyError, AccountProxyManager
 from muse_connect.acp.context import THREAD_IDLE_AGE, AcpThreadRegistry, SessionMode
 from muse_connect.acp.transport import create_muse_thread, delete_muse_thread, send_muse_prompt
 from muse_connect.channels.base import ChannelRegistry
@@ -72,11 +72,19 @@ from muse_connect.proxy import (
 )
 from muse_connect.store import StateStore
 from muse_connect.web.accounts import PRIMARY, AccountManager, account_id
-from muse_connect.web.auth import StreamTicketStore, token_matches, verify_admin_request
-from muse_connect.web.browser_login import BrowserLogins
+from muse_connect.web.auth import (
+    ConsoleAuth,
+    StreamTicketStore,
+    session_stream,
+    token_matches,
+    verify_admin_request,
+)
+from muse_connect.web.browser_login import BrowserLogins, _effective_origin, _is_https
 from muse_connect.web.diagnostics import MAX_EVENTS, support_report
 from muse_connect.web.group_chat import create_group_chat_router
+from muse_connect.web.telegram_control import TelegramControl
 from muse_connect.web.update import create_update_router
+from muse_connect.web.watchdog import AccountWatchdog
 
 if TYPE_CHECKING:
     from muse_connect.channels.onebot_v11 import OneBotV11Adapter
@@ -409,8 +417,10 @@ async def _read_proxy_update(
         raise HTTPException(400, "请检查代理配置字段。") from None
 
 
-async def _read_settings_payload(request: Request, *, optional: bool = False) -> dict[str, Any]:
-    raw_body = await request.body()
+async def _read_settings_payload(
+    request: Request, *, optional: bool = False, max_bytes: int | None = None
+) -> dict[str, Any]:
+    raw_body = await _read_limited_body(request, max_bytes) if max_bytes else await request.body()
     if optional and not raw_body.strip():
         return {}
     _require_json_content_type(request, raw_body)
@@ -450,9 +460,13 @@ def create_app(
     compat = CompatEngine(context.settings, context.store, context.muse, context.router)
     proxy_manager = context.proxy_manager or ProxyManager(context.settings)
     accounts = AccountManager(context, proxy_manager, compat)
+    telegram_control = TelegramControl(accounts)
+    watchdog = AccountWatchdog(accounts, telegram_control.alert)
+    telegram_control.watchdog_enabled = lambda: watchdog.enabled
     browser_logins = BrowserLogins(accounts)
     stream_tickets = StreamTicketStore()
     settings = context.settings
+    console_auth = ConsoleAuth(settings)
     context.proxy_manager = proxy_manager
     push_manager = context.push_manager or context.router.push_manager
     settings_manager = context.settings_manager or RuntimeSettingsManager(settings)
@@ -491,13 +505,18 @@ def create_app(
     async def account_lifespan(app: FastAPI):
         async with compat.lifespan(lifespan)(app):
             await group_chat.initialize()
+            await telegram_control.load()
+            await watchdog.load()
+            monitor = asyncio.create_task(watchdog.loop(), name="account-watchdog")
             update_manager.start_background_checks()
             cleanup_task = asyncio.create_task(_media_cleanup_loop(), name="media-cleanup")
             try:
                 yield
             finally:
+                telegram_control.clear_prompt()
                 cleanup_task.cancel()
-                await asyncio.gather(cleanup_task, return_exceptions=True)
+                monitor.cancel()
+                await asyncio.gather(cleanup_task, monitor, return_exceptions=True)
                 update_manager.stop_background_checks()
                 await group_chat.close()
                 await browser_logins.close()
@@ -521,10 +540,16 @@ def create_app(
         Path(static_override) if static_override else Path(__file__).with_name("static")
     ).resolve()
 
-    def require_admin(request: Request) -> None:
+    async def require_admin(request: Request) -> None:
+        if console_auth.authenticated(request):
+            console_auth.check_write(request, _effective_origin(request))
+            request.state.console_auth = console_auth
+            return
+        if not settings.admin_token:
+            raise HTTPException(401, "请登录控制台。")
         verify_admin_request(request, settings)
 
-    def require_stream_admin(request: Request) -> None:
+    async def require_stream_admin(request: Request) -> None:
         ticket = request.query_params.get("ticket", "")
         if ticket:
             path = request.url.path
@@ -535,7 +560,10 @@ def create_app(
             )
             if stream_tickets.verify(ticket, scope=required_scope):
                 return
-        verify_admin_request(request, settings, allow_query_token=True)
+        if settings.admin_token and request.query_params.get("token"):
+            verify_admin_request(request, settings, allow_query_token=True)
+            return
+        await require_admin(request)
 
     api = APIRouter(prefix="/api", dependencies=[Depends(require_admin)])
     api.include_router(browser_logins.router())
@@ -600,6 +628,61 @@ def create_app(
     async def list_accounts() -> dict[str, Any]:
         return {"accounts": await accounts.list()}
 
+    @api.get("/telegram-control")
+    async def get_telegram_control() -> dict[str, Any]:
+        view = telegram_control.view()
+        return {**view, "watchdog": watchdog.enabled, "bindings": accounts.telegram_bot_views(list(view["bots"]))}
+
+    @api.put("/telegram-control")
+    async def save_telegram_control(request: Request) -> dict[str, Any]:
+        await telegram_control.save(await _read_settings_payload(request, max_bytes=8192))
+        return await get_telegram_control()
+
+    @api.post("/telegram-control/test")
+    async def test_telegram_control() -> dict[str, bool]:
+        await telegram_control.test()
+        return {"ok": True}
+
+    @api.put("/account-group")
+    async def move_accounts(request: Request) -> dict[str, bool]:
+        body = await _read_settings_payload(request, max_bytes=8192)
+        await accounts.set_group(body.get("ids"), body.get("group"))
+        return {"ok": True}
+
+    @api.post("/account-batch")
+    async def batch_accounts(request: Request) -> dict[str, Any]:
+        body = await _read_settings_payload(request, max_bytes=8192)
+        ids, action = body.get("ids"), body.get("action")
+        records = await accounts._records()
+        if (
+            not isinstance(ids, list) or not 1 <= len(ids) <= 50
+            or not all(isinstance(key, str) and key in records for key in ids)
+            or len(set(ids)) != len(ids) or action not in ("verify", "quota")
+        ):
+            raise HTTPException(400, "请选择 1–50 个有效账号和操作。")
+        limit = asyncio.Semaphore(3)
+
+        async def run(key: str) -> dict[str, str]:
+            error = ""
+            async with limit:
+                try:
+                    async with asyncio.timeout(45):
+                        if action == "verify":
+                            await accounts.verify(key)
+                        else:
+                            await accounts.refresh(key)
+                            if (await accounts._records()).get(key, {}).get("quota_error"):
+                                error = "额度同步失败"
+                except MuseAuthError:
+                    error = "请重新登录"
+                except TimeoutError:
+                    error = "操作超时"
+                except Exception:
+                    error = "验证失败" if action == "verify" else "额度同步失败"
+            return {"id": key, "error": error}
+
+        return {"results": await asyncio.gather(*(run(key) for key in ids))}
+
     @api.get("/account-routing")
     async def get_routing() -> dict:
         return accounts.routing.view()
@@ -635,37 +718,52 @@ def create_app(
             raise HTTPException(404, "账号操作不存在。")
         return {"id": key, "accounts": await accounts.list()}
 
-    def _telegram_bot_view(key: str) -> dict[str, Any]:
-        try:
-            bots = settings.telegram_bots()
-        except ValueError:
-            bots = {}
-        view: dict[str, Any] = {
-            "account_id": key,
-            "configured": key in bots,
-            "bot_username": None,
-            "connected": False,
+    @api.put("/watchdog")
+    async def configure_watchdog(request: Request) -> dict[str, Any]:
+        body = await _read_settings_payload(request, max_bytes=1024)
+        if not all(isinstance(body.get(key), bool) for key in ("enabled", "recover")):
+            raise HTTPException(400, "无效的巡检设置。")
+        await watchdog.configure(body["enabled"], body["recover"])
+        return watchdog.view()
+
+    @api.post("/watchdog/check")
+    async def check_watchdog() -> dict[str, Any]:
+        return await watchdog.check()
+
+    @api.get("/account-connections")
+    async def account_connections() -> dict[str, Any]:
+        records = await accounts._records()
+        proxy = accounts.account_proxy.pools_view()
+        return {
+            "telegram_enabled": settings.telegram_enabled,
+            "watchdog": watchdog.view(),
+            "bots": accounts.telegram_bot_views(list(records)),
+            "nodes": proxy["nodes"],
+            "source": proxy["source"],
+            "loaded_at": proxy["loaded_at"],
+            "quality": proxy["quality"],
+            "load_error": proxy["load_error"],
+            "pools": [
+                {key: pool[key] for key in ("account_id", "current", "mode", "manual_lock_until", "status", "pool", "sticky")}
+                for pool in proxy["accounts"] if pool["account_id"] in records
+            ],
         }
-        for status in context.channels.statuses():
-            if status.channel != ChannelType.TELEGRAM:
-                continue
-            extra_bots = (status.extra or {}).get("bots")
-            if isinstance(extra_bots, dict) and isinstance(extra_bots.get(key), dict):
-                view["bot_username"] = extra_bots[key].get("bot_username")
-                view["connected"] = bool(extra_bots[key].get("connected"))
-            elif key == PRIMARY and status.connected:
-                view["bot_username"] = (status.extra or {}).get("bot_username")
-                view["connected"] = True
-        return view
 
     @api.get("/accounts/{key}/telegram-bot")
     async def get_account_telegram_bot(key: str) -> dict[str, Any]:
         if key not in await accounts._records():
             raise HTTPException(404, "账号不存在。")
-        return _telegram_bot_view(key)
+        return accounts.telegram_bot_views([key])[0]
+
+    bot_save_lock = asyncio.Lock()
 
     @api.put("/accounts/{key}/telegram-bot")
     async def set_account_telegram_bot(key: str, request: Request) -> dict[str, Any]:
+        body = await _read_settings_payload(request, max_bytes=4096)
+        async with bot_save_lock:
+            return await save_telegram_bot(key, body)
+
+    async def save_telegram_bot(key: str, body: dict[str, Any]) -> dict[str, Any]:
         """Add/replace one account's Telegram bot token from the console.
 
         Validates format and calls Telegram getMe before saving; on any
@@ -676,7 +774,6 @@ def create_app(
 
         if key not in await accounts._records():
             raise HTTPException(404, "账号不存在。")
-        body = await _read_settings_payload(request)
         token = body.get("bot_token")
         if body.keys() - {"bot_token"} or not isinstance(token, str):
             raise HTTPException(400, "请填写 bot_token。")
@@ -698,6 +795,8 @@ def create_app(
             raise HTTPException(400, "Telegram 验证失败（getMe 未通过），未保存。请确认 token 有效且未作废。") from None
         if not isinstance(me, dict) or not me.get("username"):
             raise HTTPException(400, "Telegram 验证失败（getMe 无 bot 信息），未保存。")
+        if key not in await accounts._records():
+            raise HTTPException(404, "账号已移除，未保存。")
         bots[key] = token
         serialized = ";".join(f"{aid}={tok}" for aid, tok in bots.items())
         try:
@@ -713,7 +812,7 @@ def create_app(
             channel="web",
             metadata={"account_id": key, "bot_username": me.get("username")},
         )
-        view = _telegram_bot_view(key)
+        view = accounts.telegram_bot_views([key])[0]
         view["bot_username"] = view["bot_username"] or me.get("username")
         view["ok"] = True
         return view
@@ -752,7 +851,7 @@ def create_app(
             "ok": True,
             "version": __version__,
             "mock_mode": settings.muse_connect_mock,
-            "auth_required": bool(settings.admin_token),
+            "auth_required": True,
         }
 
     @app.get("/readyz")
@@ -923,6 +1022,34 @@ def create_app(
         )
 
     verify_limiter = _AuthVerifyLimiter()
+    login_limiter = _AuthVerifyLimiter()
+
+    @app.get("/api/auth/session")
+    async def console_session(request: Request, response: Response) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        return {"authenticated": console_auth.authenticated(request), "mode": console_auth.mode(request)}
+
+    @app.post("/api/auth/login")
+    async def console_login(request: Request, response: Response) -> dict[str, bool]:
+        console_auth.check_write(request, _effective_origin(request))
+        source = request.client.host if request.client else "unknown"
+        body = await _read_settings_payload(request, max_bytes=8192)
+        async with console_auth.lock:
+            login_limiter.check(source, monotonic())
+            try:
+                await console_auth.login(request, body, response, secure=_is_https(request))
+            except HTTPException:
+                login_limiter.record_failure(source, monotonic())
+                raise
+            login_limiter.succeed(source, monotonic())
+        response.headers["Cache-Control"] = "no-store"
+        return {"ok": True}
+
+    @app.post("/api/auth/logout")
+    async def console_logout(request: Request, response: Response) -> dict[str, bool]:
+        console_auth.check_write(request, _effective_origin(request))
+        console_auth.logout(request, response)
+        return {"ok": True}
 
     @app.post("/api/auth/verify")
     async def verify(request: Request, body: _TokenRequest) -> dict[str, bool]:
@@ -934,7 +1061,7 @@ def create_app(
                 if not token_matches(body.token, settings.admin_token):
                     raise HTTPException(401, "Invalid admin token")
             else:
-                verify_admin_request(request, settings)
+                raise HTTPException(403, "未配置 ADMIN_TOKEN，请使用控制台账号登录。")
         except HTTPException:
             verify_limiter.record_failure(source, now)
             raise
@@ -1022,20 +1149,9 @@ def create_app(
 
     @api.post("/gateway/reconnect")
     async def reconnect_gateway(
-        request: Request,
         context: AppContext = Depends(selected),
     ) -> dict[str, Any]:
-        gateway = await context.muse.reconnect()
-        if gateway.authenticated:
-            accounts.mark_authenticated(account_id(request))
-            if wake := getattr(context.watcher, "wake", None):
-                wake()
-            await context.store.record_activity(
-                level="success",
-                kind="network",
-                title="已手动重连 Muse 网关",
-                channel="web",
-            )
+        gateway = await accounts.reconnect(context, channel="web")
         return {"ok": gateway.connected and gateway.authenticated, "gateway": gateway}
 
     @api.get("/settings")
@@ -1444,56 +1560,80 @@ def create_app(
         """Per-account airport node status (names/regions only, no credentials)."""
         return accounts.account_proxy.status_view()
 
+    async def import_nodes(replace: str | None = None) -> dict[str, Any]:
+        manager = accounts.account_proxy
+        async with manager.operations:
+            try:
+                await manager.refresh_subscription(replace=replace, live=True)
+            except AccountProxyError as exc:
+                raise HTTPException(400, str(exc)) from None
+            await accounts.reload_proxies(set(manager.bindings))
+            return manager.status_view()
+
     @api.post("/proxy/accounts/refresh")
     async def refresh_account_proxy() -> dict[str, Any]:
-        await accounts.account_proxy.refresh_subscription()
-        accounts.account_proxy.start()
-        return accounts.account_proxy.status_view()
+        return await import_nodes()
+
+    @api.put("/proxy/subscription")
+    async def set_subscription(request: Request) -> dict[str, Any]:
+        body = await _read_settings_payload(request, max_bytes=8192)
+        url = body.get("url")
+        if body.keys() == {"reset"} and body["reset"] is True:
+            url = ""
+        elif body.keys() != {"url"} or not isinstance(url, str) or not url.strip() or len(url) > 4096:
+            raise HTTPException(400, "请填写有效的 HTTPS 订阅地址。")
+        view = await import_nodes(url.strip())
+        await context.store.record_activity(kind="system", title="已更改代理订阅来源", channel="web")
+        return view
 
     @api.get("/proxy/pool")
     async def get_proxy_pool() -> dict[str, Any]:
         """Per-account proxy pools: nodes, mode, current, quality scores."""
         return accounts.account_proxy.pools_view()
 
+    @api.post("/proxy/bindings")
+    async def bind_nodes(request: Request) -> dict[str, bool]:
+        body = await _read_settings_payload(request, max_bytes=32768)
+        bindings = body.get("bindings")
+        records = await accounts._records()
+        if not isinstance(bindings, dict) or not 1 <= len(bindings) <= 50 or bindings.keys() - records.keys():
+            raise HTTPException(400, "请选择 1–50 个有效账号。")
+        async with accounts.account_proxy.operations:
+            try:
+                await run_in_threadpool(accounts.account_proxy.bind_nodes, bindings)
+            except AccountProxyError as exc:
+                raise HTTPException(400, str(exc)) from None
+            await accounts.reload_proxies(set(bindings))
+        await context.store.record_activity(kind="system", title="已批量分配代理节点",
+                                            channel="web", metadata={"accounts": list(bindings)})
+        return {"ok": True}
+
     @api.put("/proxy/pool/{account_id}")
     async def put_proxy_pool(account_id: str, body: dict[str, Any]) -> dict[str, Any]:
         """Manual node bind / auto mode / pool edit for one Muse account.
-        Body: {mode?: auto|manual, node?: str, pool?: [str], sticky?: bool,
+        Body: {mode?: auto|manual|global, node?: str, pool?: [str], sticky?: bool,
         manual?: bool} — manual=true (console hand-pick) pins manual mode
         and sets a watchdog-respected lock; node names only, no credentials
         are accepted or returned."""
-        from muse_connect.account_proxy import AccountProxyError
-        if account_id not in await accounts._records():
-            raise HTTPException(404, "账号不存在。")
-        try:
-            view = accounts.account_proxy.set_pool(
-                account_id,
-                mode=body.get("mode"), pool=body.get("pool"),
-                node=body.get("node"), sticky=body.get("sticky"),
-                manual=bool(body.get("manual")))
-        except AccountProxyError as exc:
-            raise HTTPException(400, str(exc)) from None
-        await context.store.record_activity(
-            kind="system",
-            title="已更新账号代理节点",
-            channel="web",
-            metadata={"account_id": account_id, "node": view.get("current"),
-                      "mode": view.get("mode")},
-        )
-        return view
+        return await accounts.update_proxy_pool(account_id, body, channel="web")
 
     @api.post("/proxy/pool/test")
     async def test_proxy_pool(body: dict[str, Any]) -> dict[str, Any]:
         """Speed-test one node {node} or an account's whole pool {account_id}."""
-        if body.get("node"):
-            return await accounts.account_proxy.test_node(str(body["node"]))
-        if body.get("account_id"):
-            return await accounts.account_proxy.test_pool(str(body["account_id"]))
+        try:
+            async with accounts.account_proxy.operations:
+                if body.get("node"):
+                    return await accounts.account_proxy.test_node(str(body["node"]))
+                if body.get("account_id"):
+                    return await accounts.account_proxy.test_pool(str(body["account_id"]))
+        except (OSError, AccountProxyError, ValueError, TypeError, AttributeError):
+            raise HTTPException(400, "测速失败，请检查节点配置与 sing-box。") from None
         raise HTTPException(400, "须传 node 或 account_id。")
 
     @api.post("/proxy/accounts/test")
     async def test_account_proxy() -> dict[str, Any]:
-        results = await accounts.account_proxy.check_all_health()
+        async with accounts.account_proxy.operations:
+            results = await accounts.account_proxy.check_all_health()
         return {"ok": all(r["health_ok"] for r in results), "accounts": results}
 
     @api.put("/proxy")
@@ -1555,14 +1695,9 @@ def create_app(
     async def push_config_response(key: str = PRIMARY) -> dict[str, Any]:
         ctx = push_context(key)
         manager = ctx.router.push_manager
-        watchers = [c.watcher for c in accounts.im_contexts()]
-        bindings = await accounts.im_bindings()
-        last_poll_at = max(
-            (ts for w in watchers if (ts := getattr(w, "last_poll_at", None))), default=None
-        )
-        errors = [w.last_error for w in watchers if getattr(w, "last_error", None)]
-        if len(watchers) < len(accounts.routing.current.im_accounts()):
-            errors.append("部分渠道的 Muse 账号需要重新登录。")
+        watcher = ctx.watcher
+        bindings = await ctx.store.list_bindings()
+        last_poll_at = getattr(watcher, "last_poll_at", None)
         targets = manager.resolve_targets(context.channels, known_bindings=bindings)
         return {
             "account_id": key,
@@ -1578,17 +1713,13 @@ def create_app(
             "channels": manager.channel_diagnostics(context.channels, known_bindings=bindings),
             "resolved_targets": targets,
             "watcher": {
-                "poll_interval_sec": getattr(
-                    watchers[0], "poll_interval", settings.muse_watch_interval_sec
-                )
-                if watchers
-                else settings.muse_watch_interval_sec,
+                "poll_interval_sec": getattr(watcher, "poll_interval", settings.muse_watch_interval_sec),
                 "last_poll_at": (
                     last_poll_at.isoformat().replace("+00:00", "Z") if last_poll_at else None
                 ),
-                "last_error": "；".join(dict.fromkeys(errors)) or None,
-                "watched_sessions": sum(getattr(w, "watched_sessions_count", 0) for w in watchers),
-                "forwarded_count": sum(getattr(w, "forwarded_count", 0) for w in watchers),
+                "last_error": getattr(watcher, "last_error", None),
+                "watched_sessions": getattr(watcher, "watched_sessions_count", 0),
+                "forwarded_count": getattr(watcher, "forwarded_count", 0),
             },
             "persisted": manager.persisted,
             "health": await accounts.push_health(),
@@ -1605,7 +1736,7 @@ def create_app(
         health = await accounts.push_health()
         health["push_enabled"] = {
             c.router.account_id: c.router.push_manager.config.enabled
-            for c in accounts.im_contexts()
+            for c in accounts.open_contexts()
         }
         return health
 
@@ -1646,9 +1777,8 @@ def create_app(
                     kind="push", title="推送关闭，队列已丢弃",
                     detail=f"账号 {key} 丢弃 {discarded} 条未发送推送",
                     channel="web")
-        for active in accounts.im_contexts():
-            if wake := getattr(active.watcher, "wake", None):
-                wake()
+        if wake := getattr(ctx.watcher, "wake", None):
+            wake()
         await ctx.store.record_activity(
             kind="push",
             title="已更新主动推送配置",
@@ -1658,36 +1788,25 @@ def create_app(
         return await push_config_response(key)
 
     @api.post("/push/send")
-    async def send_push(body: _PushSendRequest) -> dict[str, Any]:
+    async def send_push(request: Request, body: _PushSendRequest) -> dict[str, Any]:
+        ctx = push_context(account_id(request))
         try:
-            return await context.router.send_proactive_manual(
+            return await ctx.router.send_proactive_manual(
                 body.text,
                 channels=body.channels,
                 route_ids=body.route_ids,
                 include_prefix=body.include_prefix,
                 target=body.target,
-                known_bindings=await accounts.im_bindings(),
             )
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from None
 
     @api.post("/push/poll-now")
-    async def poll_push_now() -> dict[str, Any]:
-        watchers = [ctx.watcher for ctx in accounts.im_contexts()]
-        if len(watchers) != len(accounts.routing.current.im_accounts()):
-            raise HTTPException(503, "部分渠道的 Muse 账号需要重新登录。")
-        if not all(hasattr(w, "poll_now") for w in watchers):
+    async def poll_push_now(request: Request) -> dict[str, Any]:
+        watcher = push_context(account_id(request)).watcher
+        if not hasattr(watcher, "poll_now"):
             raise HTTPException(503, "当前 Muse 监听器暂不支持立即轮询。")
-        results = await asyncio.gather(*(w.poll_now() for w in watchers))
-        return {
-            "ok": all(r["ok"] for r in results),
-            "forwarded": sum(r["forwarded"] for r in results),
-            "watched_sessions": sum(r["watched_sessions"] for r in results),
-            "last_poll_at": max(
-                (r["last_poll_at"] for r in results if r["last_poll_at"]), default=None
-            ),
-            "error": "；".join(dict.fromkeys(r["error"] for r in results if r["error"])) or None,
-        }
+        return await watcher.poll_now()
 
     @api.post("/cookie")
     async def update_cookie(request: Request) -> dict[str, Any]:
@@ -2042,9 +2161,9 @@ def create_app(
         return await export_logs(request, body.ids)
 
     @app.get("/api/events", dependencies=[Depends(require_stream_admin)])
-    async def events(context: AppContext = Depends(selected)) -> StreamingResponse:
+    async def events(request: Request, context: AppContext = Depends(selected)) -> StreamingResponse:
         return StreamingResponse(
-            _activity_stream(context.store),
+            session_stream(request, _activity_stream(context.store)),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",

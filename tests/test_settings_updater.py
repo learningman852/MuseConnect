@@ -31,7 +31,7 @@ from muse_connect.models import (
 )
 from muse_connect.proxy import ProxyManager
 from muse_connect.store import StateStore
-from tests.test_router import FakeChannel, FakeMuse, inbound
+from tests.test_router import FakeChannel, FakeMuse, inbound, wait_for_sent
 
 _NEW_CHANNELS = (
     ChannelType.QQ_BOT,
@@ -119,6 +119,8 @@ def test_settings_view_matches_the_api_contract(settings: Settings) -> None:
                 "enabled": False,
                 "bot_token": "",
                 "has_bot_token": False,
+                "account_bots": "",
+                "has_account_bots": False,
                 **allowlists,
                 "sync_commands": True,
                 "reactions_enabled": True,
@@ -269,7 +271,7 @@ def test_settings_view_matches_the_api_contract(settings: Settings) -> None:
             "retry_max": 2,
         },
         "update": {
-            "repo": "znc15/MuseConnect",
+            "repo": "learningman852/MuseConnect",
             "channel": "stable",
             "github_token": "",
             "has_github_token": False,
@@ -645,8 +647,8 @@ async def test_update_checker_reads_github_release(
     settings: Settings, monkeypatch: pytest.MonkeyPatch, tag: str, has_update: bool
 ) -> None:
     monkeypatch.setattr(updater, "__version__", "0.4.0")
-    url = "https://api.github.com/repos/znc15/MuseConnect/releases/latest"
-    release_url = f"https://github.com/znc15/MuseConnect/releases/tag/{tag}"
+    url = "https://api.github.com/repos/learningman852/MuseConnect/releases/latest"
+    release_url = f"https://github.com/learningman852/MuseConnect/releases/tag/{tag}"
 
     def github(request: httpx.Request) -> httpx.Response:
         assert request.method == "GET" and str(request.url) == url
@@ -703,7 +705,7 @@ async def test_update_checker_reuses_cache_until_forced_expired_or_repo_changes(
     assert await checker.check() is not other_repo
     assert (
         repos
-        == ["/repos/znc15/MuseConnect/releases/latest"] * 2
+        == ["/repos/learningman852/MuseConnect/releases/latest"] * 2
         + ["/repos/owner/repo/releases/latest"] * 2
     )
 
@@ -925,7 +927,11 @@ async def test_router_subscribes_and_pushes_to_new_im_channels(
     assert (route.route_id, route.label) == (f"{channel.value}:group:g1", "团队")
 
     adapter.sent.clear()
-    await router.handle_proactive_message(MuseMessage(seq=35, text="主动提醒"))
+    try:
+        await router.handle_proactive_message(MuseMessage(seq=35, text="主动提醒"))
+        await wait_for_sent(store, 2)
+    finally:
+        await router.stop_outbox_worker()
     assert [(item.chat_id, item.scope, item.text) for item in adapter.sent] == [
         ("g1", ChatScope.GROUP, "主动提醒"),
         ("admin", ChatScope.PRIVATE, "主动提醒"),
@@ -938,9 +944,13 @@ async def test_router_subscribes_and_pushes_to_new_im_channels(
         muse_session_id="side-a",
     )
     long_reply = "续" * 2001
-    await router.handle_bound_session_message(
-        binding, MuseMessage(text=long_reply, session_id="side-a")
-    )
+    try:
+        await router.handle_bound_session_message(
+            binding, MuseMessage(text=long_reply, session_id="side-a")
+        )
+        await wait_for_sent(store, 3)
+    finally:
+        await router.stop_outbox_worker()
     assert [(item.chat_id, item.text) for item in adapter.sent[2:]] == [("g1", long_reply)]
 
     await router.push_manager.update(store, {"include_admins": False, "routes": []})

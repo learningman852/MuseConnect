@@ -3,10 +3,10 @@ set -euo pipefail
 
 # MuseConnect Linux Docker Compose one-click installer
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/znc15/MuseConnect/main/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/learningman852/MuseConnect/main/install.sh | bash
 #   bash install.sh --dir /opt/museconnect --port 8080 --ffmpeg --allow-remote-http --yes
 
-REPO="znc15/MuseConnect"
+REPO="learningman852/MuseConnect"
 BRANCH="main"
 INSTALL_DIR="/opt/museconnect"
 HOST_PORT="8080"
@@ -47,7 +47,7 @@ usage() {
 MuseConnect Linux 一键部署脚本 (Docker Compose)
 
 用法:
-  curl -fsSL https://raw.githubusercontent.com/znc15/MuseConnect/main/install.sh | bash
+  curl -fsSL https://raw.githubusercontent.com/learningman852/MuseConnect/main/install.sh | bash
   bash install.sh [选项]
 
 选项:
@@ -62,10 +62,10 @@ MuseConnect Linux 一键部署脚本 (Docker Compose)
   --proxy <URL>           可选出站代理地址 (例如 http://127.0.0.1:7890)
   --tag <标签>            指定镜像标签 (默认按 --ffmpeg 自动选择 latest 或 latest-ffmpeg)
   --build                 本地构建镜像而非拉取预构建镜像
-  --repo <owner/repo>     GitHub 仓库 (默认: znc15/MuseConnect)
+  --repo <owner/repo>     GitHub 仓库 (默认: learningman852/MuseConnect)
   --branch <分支>         配置文件下载分支 (默认: main)
   -y, --yes               跳过交互提问，按参数和默认值直接部署
-  --dry-run               仅生成配置文件，不拉取镜像也不启动容器
+  --dry-run               仅检查安装选项和目录，不写入文件、不启动容器
   -h, --help              显示此帮助信息
 EOF
 }
@@ -503,10 +503,9 @@ EOF
   chmod 700 "${INSTALL_DIR}/data" 2>/dev/null || true
   # Container runs as non-root UID 10001 (muse)
   if [ "$(id -u)" -eq 0 ] || [ -n "$SUDO" ]; then
-    run_root chown -R 10001:10001 "${INSTALL_DIR}/data" 2>/dev/null || true
+    run_root chown 10001:10001 "${INSTALL_DIR}/data" || die "无法设置数据目录权限。"
   else
-    warn "未检测到 root/sudo，无法将 data/ 所有者改为 UID 10001，已放宽目录权限以便容器写入。"
-    chmod -R a+rwX "${INSTALL_DIR}/data" 2>/dev/null || true
+    die "请以 root 或 sudo 运行以设置 data/ 所有者为 UID 10001，不能放宽凭据目录权限。"
   fi
   ok "已写入 ${INSTALL_DIR}/.env 并初始化数据目录"
 }
@@ -554,7 +553,8 @@ print_summary() {
   if [ -n "$host_ip" ]; then
     printf "局域网地址:     http://%s:%s\n" "${host_ip}" "${HOST_PORT}"
   fi
-  printf "管理员 Token:   %s\n" "${ADMIN_TOKEN}"
+  printf "控制台登录:     请在 .env 设置 ADMIN_USERNAME 和 ADMIN_PASSWORD（12–256 字符），再运行 docker compose up -d --force-recreate。\n"
+  printf "脚本访问:       ADMIN_TOKEN 仅用于程序接口，不是登录密码。\n"
   printf "\n"
   if [ "$USE_BROWSER" = "true" ]; then
     if [ "$ALLOW_REMOTE_HTTP" = "true" ]; then
@@ -580,17 +580,21 @@ main() {
   if [ "$(uname -s)" != "Linux" ] && [ "$DRY_RUN" -ne 1 ]; then
     warn "当前系统为 $(uname -s)，此脚本主要面向 Linux 服务器 Docker Compose 部署。"
   fi
-  detect_sudo
   collect_options
-  if [ "$DRY_RUN" -ne 1 ]; then
-    ensure_docker
+  if [ -e "$INSTALL_DIR/data" ] || [ -e "$INSTALL_DIR/.env" ] || [ -e "$INSTALL_DIR/docker-compose.override.yml" ]; then
+    die "检测到已有部署或自定义配置，未写入任何文件。请使用 scripts/nas_upgrade.py --dry-run 检查旧项目。"
   fi
-  prepare_files
   if [ "$DRY_RUN" -eq 1 ]; then
-    ok "Dry-run 完成，未拉取镜像或启动容器"
-  else
-    start_services
+    ok "Dry-run 完成，未写入配置、拉取镜像或启动容器"
+    return
   fi
+  detect_sudo
+  if [ "$(id -u)" -ne 0 ] && [ -z "$SUDO" ]; then
+    die "初次安装需要 root 或 sudo 设置数据目录权限。"
+  fi
+  ensure_docker
+  prepare_files
+  start_services
   print_summary
 }
 

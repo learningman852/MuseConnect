@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, field_validator
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from muse_connect.models import VoiceMode
@@ -14,6 +14,7 @@ from muse_connect.models import VoiceMode
 DEFAULT_TTS_VOICE = "zh-CN-XiaoxiaoNeural"
 DEFAULT_CARTESIA_VERSION = "2026-08-14"
 ApiMode = Literal["side", "main", "ephemeral"]
+FORK_REPO = "learningman852/MuseConnect"
 
 
 def _parse_csv_set(raw: str) -> set[str]:
@@ -41,11 +42,19 @@ class Settings(BaseSettings):
     muse_connect_port: int = Field(default=8080, alias="MUSE_CONNECT_PORT")
     muse_connect_data_dir: Path = Field(default=Path("./data"), alias="MUSE_CONNECT_DATA_DIR")
     muse_connect_mock: bool = Field(default=False, alias="MUSE_CONNECT_MOCK")
+    recovery_owner: Literal["external", "internal"] = Field(default="external", alias="MUSE_RECOVERY_OWNER")
     muse_connect_log_level: str = Field(default="INFO", alias="MUSE_CONNECT_LOG_LEVEL")
     muse_log_format: Literal["text", "json"] = Field(default="text", alias="MUSE_LOG_FORMAT")
 
     # Web Admin security
     admin_token: str = Field(default="", alias="ADMIN_TOKEN", repr=False)
+    admin_username: str = Field(default="admin", alias="ADMIN_USERNAME")
+    admin_password: SecretStr = Field(default=SecretStr(""), alias="ADMIN_PASSWORD", repr=False)
+
+    @field_validator("admin_token")
+    @classmethod
+    def reject_example_token(cls, value: str) -> str:
+        return "" if value.strip() == "change-me-to-a-strong-random-token" else value
 
     # Web sign-in (remote Selenium + VNC, or the built-in CDP screen)
     browser_login_mode: str = Field(default="auto", alias="MUSE_BROWSER_LOGIN")
@@ -277,7 +286,7 @@ class Settings(BaseSettings):
     line_allowed_groups: str = Field(default="", alias="LINE_ALLOWED_GROUPS")
 
     # Update checker & online updater
-    update_check_repo: str = Field(default="znc15/MuseConnect", alias="UPDATE_CHECK_REPO")
+    update_check_repo: str = Field(default=FORK_REPO, alias="UPDATE_CHECK_REPO")
     update_channel: Literal["stable", "prerelease"] = Field(
         default="stable", alias="UPDATE_CHANNEL"
     )

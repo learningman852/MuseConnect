@@ -889,6 +889,7 @@ class MuseGateway(MuseClient):
         def reconnect() -> None:
             if (
                 self._gateway is not None
+                or self._profile_cookie
                 or self.settings.cookies_file.is_file()
                 or self.settings.muse_cookie.strip()
             ):

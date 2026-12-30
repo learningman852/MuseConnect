@@ -1120,6 +1120,7 @@ version = "0.11.8"
 source = { editable = "." }
 dependencies = [
     { name = "agent-client-protocol" },
+    { name = "aiohttp" },
     { name = "aiosqlite" },
     { name = "cryptography" },
     { name = "edge-tts" },
@@ -1149,6 +1150,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "agent-client-protocol", specifier = ">=1.1.0" },
+    { name = "aiohttp", specifier = ">=3.12" },
     { name = "aiosqlite", specifier = ">=0.20.0" },
     { name = "cryptography", specifier = ">=42.0.0" },
     { name = "edge-tts", specifier = ">=7.0.0" },

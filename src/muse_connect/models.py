@@ -530,8 +530,8 @@ class AboutInfo(BaseModel):
     version: str
     description: str = ""
     license: str = "MIT"
-    repo_url: str = "https://github.com/znc15/MuseConnect"
-    releases_url: str = "https://github.com/znc15/MuseConnect/releases"
+    repo_url: str = "https://github.com/learningman852/MuseConnect"
+    releases_url: str = "https://github.com/learningman852/MuseConnect/releases"
     python_version: str = ""
     muse_cli_version: str = ""
     ffmpeg_available: bool = False

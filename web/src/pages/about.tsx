@@ -27,9 +27,9 @@ const deployLabels: Record<DeployMode, string> = {
   docker: "Docker Compose", git_source: "Git 源码", pip: "Python 包",
 };
 const deployCommands: Record<DeployMode, string> = {
-  docker: "docker compose pull && docker compose up -d",
-  git_source: "git pull origin main && uv sync && cd web && npm ci && npm run build",
-  pip: "pip install -U muse-connect",
+  docker: "git pull --ff-only https://github.com/learningman852/MuseConnect.git main && docker compose up -d --build",
+  git_source: "git pull --ff-only https://github.com/learningman852/MuseConnect.git main && uv sync --frozen && cd web && npm ci && npm run build",
+  pip: "pip install -U git+https://github.com/learningman852/MuseConnect.git@main",
 };
 const strategyReadyLabel: Record<UpdateStrategy, string> = {
   webhook: "在线更新已就绪",
@@ -134,10 +134,10 @@ function AboutHero({ about, channel, onChannel, checking, canUpdate, strategy, o
         <CheckIcon size={15} className={checking ? "gc-spin" : ""} aria-hidden="true" />检查更新
       </Button>
       <ButtonLink href={about.repo_url} target="_blank" rel="noreferrer" variant="outline" size="sm" className="action-button about-external">
-        <Github size={15} aria-hidden="true" />GitHub 仓库
+        <Github size={15} aria-hidden="true" />{about.repo_url.replace("https://github.com/", "")}
       </ButtonLink>
       <ButtonLink href={about.releases_url} target="_blank" rel="noreferrer" variant="outline" size="sm" className="action-button about-external">
-        <History size={15} aria-hidden="true" />Releases 历史
+        <History size={15} aria-hidden="true" />{about.repo_url === "https://github.com/learningman852/MuseConnect" ? "分支发布记录" : "仅检查版本 · 禁止安装"}
       </ButtonLink>
     </div>
   </section>;
@@ -528,9 +528,10 @@ function BackupPanel({ api, notify, backups }: {
       <label className="about-backup-secret">
         <input type="checkbox" checked={includeSecrets} disabled={busy === "create"}
           onChange={(event) => setIncludeSecrets(event.target.checked)} />
-        包含凭证
+        包含凭证与数据库（请私密保管）
       </label>
     </div>
+    {!includeSecrets && <p role="status">脱敏仅保留 Telegram 命令同步和表情反馈偏好，不含备注、账号、会话或数据库，不能用于迁移。</p>}
     {restoreResult && <p className="about-backup-status" role="status">
       已从 {restoreResult.filename} 恢复 {restoreResult.restoredFiles} 个文件
       {restoreResult.preBackupId ? `，恢复前快照 ${restoreResult.preBackupId}` : ""}。请重启 MuseConnect 使其生效。
@@ -546,7 +547,7 @@ function BackupPanel({ api, notify, backups }: {
           <strong>{backup.filename}</strong>
           <span>
             {versionLabel(backup.version)} / {fileSize(backup.size_bytes)} / {stampLabel(backup.created_at)}
-            {backup.include_secrets === false && <Badge tone="neutral">脱敏</Badge>}
+            <Badge tone="neutral">{backup.include_secrets === false ? "脱敏偏好" : "可能含凭证"}</Badge>
           </span>
           {backup.note && <span>{backup.note}</span>}
         </div>
@@ -587,7 +588,7 @@ function BackupPanel({ api, notify, backups }: {
         <AlertDialog.Content className="panel proxy-dialog">
           <AlertDialog.Title>恢复备份？</AlertDialog.Title>
           <AlertDialog.Description>
-            {restoring?.filename} 将覆盖当前数据库与账号文件，恢复前会自动创建快照。
+            {restoring?.filename} {restoring?.include_secrets === false ? "仅合并偏好设置" : "将覆盖当前数据库与账号文件"}，恢复前会自动创建快照。
           </AlertDialog.Description>
           <div className="proxy-dialog-actions">
             <AlertDialog.Cancel asChild><Button variant="outline">取消</Button></AlertDialog.Cancel>

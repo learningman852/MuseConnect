@@ -17,26 +17,35 @@ from uuid import uuid4
 
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi import HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 
+from muse_connect.account_proxy import AccountProxyError, AccountProxyManager
 from muse_connect.compat.engine import CompatEngine
 from muse_connect.compat.schema import CompatError
-from muse_connect.core.push import PushConfigManager
 from muse_connect.core.extras import (
-    ProxyQuality, SearchIndex,
-    apply_bot_config, best_account, encrypted_backup,
-    login_health, quota_ranking,
+    apply_bot_config,
+    best_account,
+    login_health,
+    quota_ranking,
 )
+from muse_connect.core.push import PushConfigManager
+from muse_connect.core.router import MessageRouter
 from muse_connect.core.settings_manager import RuntimeSettingsManager
 from muse_connect.media.stt import STTClient
 from muse_connect.media.tts import TTSClient
-from muse_connect.core.router import MessageRouter
-from muse_connect.models import ActivityEvent, GatewayStatus, InboundMessage, ReactionEvent, utc_now
+from muse_connect.models import (
+    ActivityEvent,
+    ChannelType,
+    GatewayStatus,
+    InboundMessage,
+    ReactionEvent,
+    utc_now,
+)
 from muse_connect.muse.base import MuseAuthError, MuseClient, MuseError
 from muse_connect.muse.gateway import MuseGateway, _cookie_header, parse_cookie_input
 from muse_connect.muse.mock import MockMuseGateway
 from muse_connect.muse.quota import QuotaAuthError, QuotaError, decode_quota, fetch_quota
 from muse_connect.muse.watcher import MuseWatcher, WatcherGateway
-from muse_connect.account_proxy import AccountProxyManager
 from muse_connect.proxy import ProxyManager
 from muse_connect.store import StateStore
 from muse_connect.web.routing import PRIMARY as PRIMARY
@@ -62,6 +71,7 @@ class _Workspace:
             self.proxy_manager.remove_change_listener(self.proxy_listener)
             self.proxy_listener = None
         await self.context.watcher.stop()
+        await self.context.router.stop_outbox_worker()
         await self.engine.close()
         await self.context.muse.close()
         await self.context.store.close()
@@ -92,6 +102,7 @@ class AccountManager:
         self._lock = asyncio.Lock()
         self._open: dict[str, _Workspace] = {}
         self._key: Fernet | None = None
+        self.account_proxy.source_cipher = self._cipher
         self._refreshing: set[str] = set()
         self.compat = compat
         self.routing = Routing(service.settings, service.store)
@@ -101,8 +112,9 @@ class AccountManager:
         self._initialized = False
         self.group_account_in_use: Callable[[str], Awaitable[bool]] | None = None
         self.group_inbound: Callable[[InboundMessage], Awaitable[bool]] | None = None
+        self.telegram_command: Callable[[InboundMessage], Awaitable[bool]] | None = None
         service.router.im_dispatch = self._dispatch_from_router
-        self.proxy_quality = ProxyQuality()
+        self.proxy_quality = self.account_proxy.quality
         self._wire_router_extras(service.router)
         service.router.account_id = PRIMARY
         service.router.owns_channel = lambda ch: self._owns_channel(PRIMARY, ch)
@@ -118,15 +130,16 @@ class AccountManager:
         if self._initialized:
             return
         await self.routing.load()
-        await self.account_proxy.initialize()
         self.acp_owners = json.loads(await self.service.store.get_kv("acp:accounts") or "{}")
         records = await self._records()
+        self._expired.update(key for key, record in records.items() if record.get("quota_rejected"))
         await self.routing.prune(set(records))
         # The initial login can originate from cookies.txt or the environment.
         # Retain its identity across an expired handshake and subsequent renewal.
         status = await self.service.muse.get_status()
         if status.authenticated and status.vm_id and records[PRIMARY].get("vm_id") != status.vm_id:
             self._remember_primary(records, status)
+            self._expired.discard(PRIMARY)
             await self._write(records)
         # Restore only accounts with a background role, concurrently: one
         # slow/broken account must not stall the others (startup decoupling).
@@ -157,7 +170,7 @@ class AccountManager:
 
         jobs = [
             restore(key, record) for key, record in records.items()
-            if key != PRIMARY and (
+            if key != PRIMARY and key not in self._expired and (
                 record.get("yolo")
                 or key in self.routing.current.targets()
                 or key in self._bot_accounts()
@@ -284,7 +297,13 @@ class AccountManager:
             return await self._dispatch_account(event)
         return await self.dispatch(event)
 
+    def unknown_bot(self, event: InboundMessage | ReactionEvent) -> bool:
+        return bool(event.channel == ChannelType.TELEGRAM and self.service.settings.telegram_account_bots.strip()
+                    and event.account_id not in self._bot_accounts())
+
     async def dispatch(self, event: InboundMessage | ReactionEvent) -> bool:
+        if self.unknown_bot(event):
+            return True
         if isinstance(event, InboundMessage) and self.group_inbound and await self.group_inbound(event):
             return True
         return await self._dispatch_account(event)
@@ -295,14 +314,37 @@ class AccountManager:
         except ValueError:
             return set()
 
+    def telegram_bot_views(self, keys: list[str]) -> list[dict[str, Any]]:
+        bots = self._bot_accounts()
+        adapter = self.service.channels.get(ChannelType.TELEGRAM)
+        status = adapter.status() if adapter else None
+        extra = status.extra if status and status.extra else {}
+        workers = extra.get("bots")
+        if not isinstance(workers, dict):
+            workers = {PRIMARY: {"bot_username": extra.get("bot_username"),
+                                 "connected": bool(status and status.connected)}}
+        return [
+            {
+                "account_id": key,
+                "configured": key in bots,
+                "bot_username": workers.get(key, {}).get("bot_username"),
+                "connected": bool(workers.get(key, {}).get("connected")),
+            }
+            for key in keys
+        ]
+
     def _owns_channel(self, key: str, channel) -> bool:
         # With per-account Telegram bots, only the bot's own account pushes
         # via Telegram; other channels keep the single routing assignment.
-        if channel.value == "telegram" and len(self._bot_accounts()) > 1:
+        if channel.value == "telegram" and self.service.settings.telegram_account_bots.strip():
             return key in self._bot_accounts()
         return self.routing.current.channel(channel) == key
 
     async def _dispatch_account(self, event: InboundMessage | ReactionEvent) -> bool:
+        if self.unknown_bot(event):
+            return True
+        if isinstance(event, InboundMessage) and self.telegram_command and await self.telegram_command(event):
+            return True
         # A message arriving via an account's own bot goes straight to
         # that account, bypassing the single-channel routing assignment.
         key = event.account_id or self.routing.current.channel(event.channel)
@@ -523,6 +565,55 @@ class AccountManager:
         # Every opened account workspace (multi-bot: all 7), primary first.
         return [self.service, *(ws.context for ws in self._open.values())]
 
+    async def reload_proxies(self, keys: set[str]) -> None:
+        outcomes = await asyncio.gather(*(
+            ctx.muse.reload_proxy() for ctx in self.open_contexts()
+            if ctx.router.account_id in keys and hasattr(ctx.muse, "reload_proxy")
+        ), return_exceptions=True)
+        if any(isinstance(outcome, BaseException) for outcome in outcomes):
+            raise HTTPException(502, "网关未能重载代理。")
+
+    async def activate_pool(self, key: str, previous: dict[str, Any]) -> None:
+        try:
+            async with asyncio.timeout(30):
+                await self.reload_proxies({key})
+        except (Exception, asyncio.CancelledError) as error:
+            try:
+                await run_in_threadpool(self.account_proxy.restore_pool, key, previous)
+                async with asyncio.timeout(30):
+                    await self.reload_proxies({key})
+            except Exception:
+                raise HTTPException(503, "节点回滚未完成，请检查代理服务。") from None
+            if isinstance(error, asyncio.CancelledError):
+                raise
+            raise HTTPException(502, "重载失败，已回滚原节点。") from None
+
+    async def update_proxy_pool(
+        self, key: str, body: dict[str, Any], *, channel: str,
+        validate: Callable[[], bool] | None = None,
+    ) -> dict[str, Any]:
+        async with self.account_proxy.operations:
+            async with self._lock:
+                self._require(await self._records(), key)
+                if validate and not validate():
+                    raise HTTPException(409, "节点或权限已变化，请重新选择。")
+                previous = self.account_proxy.pool_config(key)
+                try:
+                    view = await run_in_threadpool(
+                        self.account_proxy.set_pool, key,
+                        mode=body.get("mode"), pool=body.get("pool"),
+                        node=body.get("node"), sticky=body.get("sticky"),
+                        manual=body.get("manual", False),
+                    )
+                except AccountProxyError as exc:
+                    raise HTTPException(400, str(exc)) from None
+            await self.activate_pool(key, previous)
+        await self.service.store.record_activity(
+            kind="system", title="已更新账号代理节点", channel=channel,
+            metadata={"account_id": key, "node": view.get("current"), "mode": view.get("mode")},
+        )
+        return view
+
     def im_contexts(self) -> list[AppContext]:
         return [
             self.service if key == PRIMARY else self._open[key].context
@@ -724,8 +815,8 @@ class AccountManager:
             on_push_enqueued=router.after_push_enqueued,
             followup_cursors=lambda: getattr(router.muse, "followup_cursors", dict)(),
             on_followup=router.deliver_followup,
-            is_push_enabled=lambda: (
-                push.config.enabled or key not in self.routing.current.targets()
+            is_push_enabled=lambda: push.config.enabled and (
+                key in self.routing.current.targets() or key in self._bot_accounts()
             ),
             is_yolo_enabled=lambda: settings.muse_yolo_mode,
         )
@@ -775,7 +866,8 @@ class AccountManager:
 
     async def _resolve(self, key: str) -> _Workspace:
         if key not in self._open:
-            record = self._require(await self._records(), key)
+            records = await self._records()
+            record = self._require(records, key)
             try:
                 gateway, _ = await self._login(key, self._cookie(record), record["vm_id"])
             except MuseAuthError:
@@ -783,6 +875,8 @@ class AccountManager:
                 raise
             self._expired.discard(key)
             self._open[key] = await self._workspace(key, gateway, yolo=record.get("yolo", False))
+            if record.pop("quota_rejected", None):
+                await self._write(records)
         return self._open[key]
 
     @asynccontextmanager
@@ -871,7 +965,7 @@ class AccountManager:
             if status and not status.cookie_present:
                 vm_id = ""
             quota_matches = bool(vm_id) and record.get("quota_vm") == vm_id
-            expired = key in self._expired or getattr(client, "login_expired", False)
+            expired = key in self._expired or record.get("quota_rejected", False) or getattr(client, "login_expired", False)
             result.append(
                 {
                     "id": key,
@@ -880,8 +974,12 @@ class AccountManager:
                     if key == PRIMARY
                     else record.get("yolo", False),
                     "connected": status.connected if status else None,
+                    "login_issue": ("额度接口拒绝当前登录，请重新登录" if record.get("quota_rejected")
+                                    else "Muse 登录已失效，请重新登录" if getattr(client, "login_expired", False)
+                                    else "凭据不可用，请检查账号密钥或重新登录" if expired else ""),
                     "expired": expired,
                     "label": record.get("label", ""),
+                    "group": record.get("group", ""),
                     "identity": (status.identity if status else "") or record.get("identity", ""),
                     "vm_id": vm_id,
                     "authenticated": False if expired else status.authenticated if status else None,
@@ -963,6 +1061,7 @@ class AccountManager:
                 cipher = self._cipher(create=len(records) == 1)
                 records[key] = {
                     **record,
+                    "quota_rejected": False,
                     "label": label if "label" in body else record.get("label", ""),
                     "credential": cipher.encrypt(cookie.encode()).decode(),
                     "vm_id": status.vm_id,
@@ -1013,6 +1112,17 @@ class AccountManager:
             self._require(records, key)["label"] = _label(label)
             await self._write(records)
 
+    async def set_group(self, ids: list[str], group: str) -> None:
+        if not isinstance(group, str) or len(group.strip()) > 24 or not group.isprintable():
+            raise HTTPException(400, "分组名最多 24 个可见字符。")
+        if not isinstance(ids, list) or not 1 <= len(ids) <= 50 or not all(isinstance(key, str) for key in ids):
+            raise HTTPException(400, "请选择 1–50 个账号。")
+        async with self._lock:
+            records = await self._records()
+            for key in ids:
+                self._require(records, key)["group"] = group.strip()
+            await self._write(records)
+
     async def remove(self, key: str):
         if key == PRIMARY:
             raise HTTPException(409, "初始账号由原有凭证管理。")
@@ -1036,8 +1146,23 @@ class AccountManager:
             if old:
                 await old.close()
 
-    def mark_authenticated(self, key: str) -> None:
-        self._expired.discard(key)
+    async def mark_authenticated(self, key: str) -> None:
+        async with self._lock:
+            records = await self._records()
+            if records.get(key, {}).pop("quota_rejected", None):
+                await self._write(records)
+            self._expired.discard(key)
+
+    async def reconnect(self, context: AppContext, *, channel: str) -> GatewayStatus:
+        gateway = await context.muse.reconnect()
+        if gateway.authenticated:
+            await self.mark_authenticated(context.router.account_id)
+            if wake := getattr(context.watcher, "wake", None):
+                wake()
+            await context.store.record_activity(
+                level="success", kind="network", title="已手动重连 Muse 网关", channel=channel,
+            )
+        return gateway
 
     async def verify(self, key: str):
         async with self.use(key) as ctx:
@@ -1046,7 +1171,7 @@ class AccountManager:
                 raise MuseAuthError("请重新登录 Muse。")
             if not status.authenticated or status.last_error:
                 raise HTTPException(502, "暂时无法验证登录，请稍后重试。")
-            self._expired.discard(key)
+            await self.mark_authenticated(key)
 
     @staticmethod
     def _remember_primary(records: dict[str, dict], status: GatewayStatus) -> None:
@@ -1054,7 +1179,9 @@ class AccountManager:
         same = (previous.get("vm_id") or previous.get("quota_vm")) == status.vm_id
         records[PRIMARY] = {
             **(previous if same else {}),
+            "quota_rejected": False,
             "label": previous.get("label", ""),
+            "group": previous.get("group", ""),
             "identity": status.identity,
             "vm_id": status.vm_id,
         }
@@ -1119,7 +1246,14 @@ class AccountManager:
                         }
                     )
                 else:
-                    quota = await fetch_quota(cookie, self.proxy)
+                    try:
+                        bound_proxy = self.account_proxy.proxy_url_for_account(key)
+                    except AccountProxyError:
+                        raise QuotaError("账号代理不可用，请检查已绑定节点。") from None
+                    if bound_proxy:
+                        quota = await fetch_quota(cookie, self.proxy, account_proxy=bound_proxy)
+                    else:
+                        quota = await fetch_quota(cookie, self.proxy)
             except QuotaError as exc:
                 quota, error = None, str(exc)
                 rejected = isinstance(exc, QuotaAuthError)
@@ -1148,11 +1282,13 @@ class AccountManager:
                     raise HTTPException(409, "账号已变化，请重新刷新额度。")
                 if rejected:
                     self._expired.add(key)
+                    record["quota_rejected"] = True
                 if record.get("quota_vm") != vm:
                     record.pop("quota", None)
                     record.pop("quota_history", None)
                 if quota:
                     self._expired.discard(key)
+                    record.pop("quota_rejected", None)
                     samples = record.get("quota_history", [])
                     record["quota_history"] = (samples + [quota])[-96:]
                     record["quota"] = quota

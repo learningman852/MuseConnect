@@ -36,7 +36,15 @@ from muse_connect.muse.base import MuseClient
 from muse_connect.muse.watcher import MuseWatcher
 from muse_connect.store import StateStore
 from muse_connect.web.app import AppContext, create_app
-from tests.test_router import FakeChannel, FakeMuse, Harness, handled, inbound, isolated_settings
+from tests.test_router import (
+    FakeChannel,
+    FakeMuse,
+    Harness,
+    handled,
+    inbound,
+    isolated_settings,
+    wait_for_sent,
+)
 
 _AUTH = {"Authorization": "Bearer push-test-token"}
 _TOPIC = "telegram:group:-100:topic:42"
@@ -86,11 +94,11 @@ async def push(tmp_path: Path) -> AsyncIterator[Harness]:
     channels.register(qq)
     channels.register(telegram)
     muse = PollMuse()
+    router = MessageRouter(settings, muse, store, channels)
     try:
-        yield Harness(
-            settings, store, muse, MessageRouter(settings, muse, store, channels), qq, telegram
-        )
+        yield Harness(settings, store, muse, router, qq, telegram)
     finally:
+        await router.stop_outbox_worker()
         await store.close()
 
 
@@ -124,6 +132,7 @@ def test_env_defaults_parse_private_group_and_topic_routes(tmp_path: Path, caplo
     assert not (manager.persisted or config.enabled or config.watch_bound_sessions)
     assert caplog.text.count("已忽略 PROACTIVE_PUSH_ROUTES") == 5
     assert parse_thread_id_from_conversation_key(_TOPIC) == "42"
+    assert parse_thread_id_from_conversation_key(f"{_TOPIC}:acct:second") == "42"
     assert parse_thread_id_from_conversation_key("telegram:group:-100") is None
     assert parse_thread_id_from_conversation_key(f"{_TOPIC}:extra") is None
     assert make_route_id(ChannelType.TELEGRAM, ChatScope.GROUP, "-100", "42") == _TOPIC
@@ -238,6 +247,7 @@ async def test_main_message_reaches_all_channels_groups_and_topics_with_attachme
     await push.router.handle_proactive_message(
         MuseMessage(seq=37, message_id="push-37", text=text, attachments=[photo])
     )
+    await wait_for_sent(push.store, 6)
     deliveries = push.qq.sent + push.telegram.sent
     assert [(m.channel, m.scope, m.chat_id, m.thread_id) for m in deliveries] == [
         ("qq", "group", "100", None),
@@ -248,24 +258,26 @@ async def test_main_message_reaches_all_channels_groups_and_topics_with_attachme
         ("telegram", "private", "20", None),
     ]
     assert all(m.text == (f"[Muse 主动消息]\n{text}" if text else "") for m in deliveries)
-    assert all(m.attachments == [photo] and m.reply_to_message_id is None for m in deliveries)
-    activity = (await push.store.list_activities())[-1]
-    assert (activity.kind, activity.title) == ("push", "Muse 主动消息")
-    assert activity.metadata["sent_count"] == 6 and not activity.metadata["failed_count"]
-    assert (activity.metadata["seq"], activity.metadata["message_id"]) == (37, "push-37")
+    for message in deliveries:
+        assert message.reply_to_message_id is None and len(message.attachments) == 1
+        attachment = message.attachments[0]
+        assert attachment.kind == photo.kind and attachment.filename == photo.filename
+        assert Path(attachment.local_path).read_bytes() == b"image"
+    health = await push.store.outbox_health(account_id="default")
+    assert health["sent"] == 6 and not health["pending"] and not health["blocked"]
 
 
 async def test_main_push_off_and_no_reachable_targets(push: Harness) -> None:
     manager = push.router.push_manager
     await manager.update(push.store, {"include_admins": False, "fallback_to_allowed": False})
-    await push.router.handle_proactive_message(MuseMessage(text="没有接收对象"))
-    activity = (await push.store.list_activities())[-1]
-    assert activity.level == "warn" and "未找到可达" in activity.detail
-    assert activity.metadata["targets"] == []
+    rows = await push.router.prepare_proactive_message(MuseMessage(text="没有接收对象"))
+    await push.store.consume_push_event(event_key="no-target", rows=rows)
+    health = await push.store.outbox_health(account_id="default")
+    assert health["blocked"] == 1 and health["blocked_by_class"] == {"no_target": 1}
     await manager.update(push.store, {"enabled": False, "include_admins": True})
     await push.router.handle_proactive_message(MuseMessage(text="关停中"))
     assert not (push.qq.sent or push.telegram.sent)
-    assert len(await push.store.list_activities()) == 1
+    assert (await push.store.outbox_health(account_id="default"))["pending"] == 0
 
 
 async def test_bound_watcher_suppresses_normal_reply_then_delivers_next_topic_message(
@@ -285,11 +297,12 @@ async def test_bound_watcher_suppresses_normal_reply_then_delivers_next_topic_me
     watcher = MuseWatcher(
         cast(MuseClient, gateway),
         push.store,
-        on_proactive_message=push.router.handle_proactive_message,
+        on_proactive_message=push.router.prepare_proactive_message,
         on_approval=push.router.handle_approval_event,
         on_auth_error=push.router.handle_auth_error,
         should_watch_bound_sessions=lambda: True,
-        on_bound_session_message=push.router.handle_bound_session_message,
+        on_bound_session_message=push.router.prepare_bound_session_message,
+        on_push_enqueued=push.router.after_push_enqueued,
     )
     await watcher.poll_once()
     assert await push.store.get_kv(_SIDE_CURSOR) == "0"
@@ -354,16 +367,14 @@ async def test_bound_watcher_suppresses_normal_reply_then_delivers_next_topic_me
 
     push.muse.histories["side-a"].append(MuseMessage(seq=15, session_id="side-a", text="稍后提醒"))
     await watcher.poll_once()
+    await wait_for_sent(push.store, 1)
     assert [(m.chat_id, m.thread_id, m.text) for m in push.telegram.sent[1:]] == [
         ("-100", "42", "[Muse 子对话推送 · 项目甲]\n稍后提醒"),
     ]
     assert not push.qq.sent
     activity = (await push.store.list_activities())[-1]
-    assert (activity.title, activity.channel, activity.session_id) == (
-        "Muse 子对话主动消息",
-        "telegram",
-        "side-a",
-    )
+    assert activity.title == "Muse 主动消息已入队"
+    assert (await handled(push.store))["session:side-a:seq:15"] == "watcher"
 
 
 @pytest.mark.parametrize("scope, chat_id", [(ChatScope.GROUP, "100"), (ChatScope.PRIVATE, "12")])
@@ -379,10 +390,11 @@ async def test_bound_push_uses_exact_qq_chat_and_respects_channel_selection(
     )
     message = MuseMessage(seq=200, session_id="side-b", text="会话内提醒")
     await push.router.handle_bound_session_message(binding, message)
+    await wait_for_sent(push.store, 1)
     assert [(m.chat_id, m.scope, m.thread_id) for m in push.qq.sent] == [(chat_id, scope, None)]
     assert not push.telegram.sent
     await push.router.push_manager.update(push.store, {"channels": ["telegram"]})
-    await push.router.handle_bound_session_message(binding, message)
+    assert not await push.router.prepare_bound_session_message([binding], message)
     assert len(push.qq.sent) == 1
 
 
@@ -426,6 +438,7 @@ async def test_manual_broadcast_filters_override_and_errors(push: Harness) -> No
             "thread_id": "17",
             "label": "",
             "source": "manual",
+            "account_id": None,
             "ok": True,
             "error": None,
         }
@@ -614,7 +627,8 @@ async def test_config_api_shape_normalized_persistence_and_wake(
     response = await client.get("/api/push/config", headers=_AUTH)
     state = response.json()
     assert response.status_code == 200 and not state["persisted"]
-    assert set(state) == {"config", "channels", "resolved_targets", "watcher", "persisted"}
+    assert set(state) == {"config", "channels", "resolved_targets", "watcher", "persisted", "account_id", "accounts", "health"}
+    assert state["account_id"] == state["accounts"][0]["account_id"] == "default"
     assert state["watcher"] == {
         "poll_interval_sec": 7.0,
         "last_poll_at": "2026-12-08T10:00:00Z",
@@ -629,6 +643,7 @@ async def test_config_api_shape_normalized_persistence_and_wake(
         "thread_id": None,
         "label": "管理员 10",
         "source": "admin",
+        "account_id": None,
     }
     response = await client.put(
         "/api/push/config",
@@ -712,6 +727,7 @@ async def test_send_api_reports_actual_deliveries_and_helpful_400_errors(
                 "thread_id": None,
                 "label": "管理员 20",
                 "source": "admin",
+                "account_id": None,
                 "ok": True,
                 "error": None,
             }
@@ -768,15 +784,18 @@ async def test_runtime_loads_push_policy_before_first_poll(
     async with app.router.lifespan_context(app):
         assert context.push_manager is context.router.push_manager
         assert context.push_manager.persisted and not context.push_manager.config.enabled
-        assert muse.polls == [(None, 0, False)]
+        assert not muse.polls
         muse.enqueue_proactive_message("自动转发已关闭")
         assert (await context.watcher.poll_now())["forwarded"] == 0
         await context.push_manager.update(
             context.store, {"enabled": True, "forward_mode": "all_unhandled"}
         )
+        assert (await context.watcher.poll_now())["forwarded"] == 0
+        assert not qq.sent
         muse.enqueue_proactive_message("恢复转发")
         assert (await context.watcher.poll_now())["forwarded"] == 1
         assert muse.polls[-1][2] is True
+        await wait_for_sent(context.store, 2)
         assert [message.text for message in qq.sent] == ["恢复转发", "恢复转发"]
 
         delivered = asyncio.Event()

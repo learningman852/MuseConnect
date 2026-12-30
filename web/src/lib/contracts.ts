@@ -22,6 +22,50 @@ export interface Health {
   version: string;
 }
 
+export interface TelegramBinding {
+  account_id: string;
+  configured: boolean;
+  bot_username: string | null;
+  connected: boolean;
+}
+
+export interface TelegramControl {
+  config: { bot: string; admin: string; pool: string[]; minimum: number; alerts: boolean };
+  bots: Record<string, string[]>;
+  bindings: TelegramBinding[];
+  connected: boolean;
+  watchdog: boolean;
+}
+
+export interface AccountPool {
+  account_id: string;
+  current: string;
+  mode: "manual" | "auto" | "global";
+  pool: string[];
+  sticky: boolean;
+  manual_lock_until: number | null;
+  status: {
+    region: string;
+    reason: string;
+    singbox_running: boolean;
+    health_ok: boolean | null;
+    latency_ms: number | null;
+    health_detail: string;
+  };
+}
+
+export interface AccountConnections {
+  watchdog: { enabled: boolean; recover: boolean; external?: boolean; checked_at: number | null; messages: string[] };
+  source: "console" | "file" | "env" | "extra" | "none";
+  loaded_at: number | null;
+  quality: { node: string; score: number; latency_ms: number; consecutive_fail: number }[];
+  telegram_enabled: boolean;
+  bots: TelegramBinding[];
+  nodes: { name: string; region: string; usable: boolean; reason: string }[];
+  pools: AccountPool[];
+  load_error: string;
+}
+
 export interface GatewayStatus {
   connected: boolean;
   authenticated: boolean;
@@ -60,6 +104,7 @@ export interface MuseQuota {
 
 export interface MuseAccount {
   id: string;
+  group: string;
   is_service: boolean;
   yolo_mode: boolean;
   expired: boolean;
@@ -980,6 +1025,7 @@ export interface GroupMember {
 }
 
 export interface GroupOutputBinding {
+  account_id: string | null;
   binding_id: string;
   group_id: string;
   channel: ImChannel;
@@ -1049,6 +1095,7 @@ export interface GroupChat {
 }
 
 export interface GroupOutputCandidate {
+  account_id: string | null;
   channel: ImChannel;
   scope: "group" | "private";
   chat_id: string;

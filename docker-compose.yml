@@ -1,6 +1,6 @@
 services:
   muse-connect:
-    image: ${MUSE_CONNECT_IMAGE:-ghcr.io/znc15/museconnect}:${MUSE_CONNECT_IMAGE_TAG:-latest}
+    image: ${MUSE_CONNECT_IMAGE:-ghcr.io/learningman852/museconnect}:${MUSE_CONNECT_IMAGE_TAG:-latest}
     build:
       context: .
       args:
@@ -125,7 +125,7 @@ services:
       ACP_REMOTE_URL: "${ACP_REMOTE_URL:-}"
       ACP_REMOTE_TOKEN: "${ACP_REMOTE_TOKEN:-}"
       # GitHub Releases 检查仓库（owner/repo）。
-      UPDATE_CHECK_REPO: "${UPDATE_CHECK_REPO:-znc15/MuseConnect}"
+      UPDATE_CHECK_REPO: "${UPDATE_CHECK_REPO:-learningman852/MuseConnect}"
     ports:
       - "${MUSE_CONNECT_HOST_PORT:-8080}:8080"
     volumes:

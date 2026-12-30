@@ -18,7 +18,8 @@ from muse_connect.config import Settings
 from muse_connect.core.group_chat import GroupChatManager, GroupSettings, MemberSettings
 from muse_connect.core.maintenance import save_uploads_checked
 from muse_connect.core.push import normalize_push_route, parse_thread_id_from_conversation_key
-from muse_connect.models import IM_CHANNELS, Attachment
+from muse_connect.models import IM_CHANNELS, Attachment, ChannelType
+from muse_connect.web.auth import session_stream
 
 if TYPE_CHECKING:
     from muse_connect.web.accounts import AccountManager
@@ -172,36 +173,26 @@ def create_group_chat_router(
     async def candidates(group_id: str):
         await manager.get_group(group_id)
         found: dict[str, dict] = {}
-        # Per-account push configs: aggregate every account's routes,
-        # tagged with the owning account (never only the primary's).
+        def add_candidate(data: dict, owner: str, source: str) -> None:
+            owner_id = owner if data["channel"] == ChannelType.TELEGRAM and settings.telegram_account_bots.strip() else None
+            try:
+                route = normalize_push_route({**data, "account_id": owner_id})
+            except ValueError:
+                return
+            found.setdefault(route.route_id, {**route.model_dump(mode="json"), "source": source})
+
         for ctx in accounts.open_contexts():
             for route in ctx.router.push_manager.config.routes:
-                found.setdefault(
-                    f"{ctx.router.account_id}:{route.route_id}",
-                    {
-                        **route.model_dump(mode="json"),
-                        "account_id": ctx.router.account_id,
-                        "source": "push_route",
-                    },
-                )
-        for item in await accounts.im_bindings():
-            if item.channel not in IM_CHANNELS:
-                continue
-            try:
-                route = normalize_push_route(
-                    {
-                        "channel": item.channel,
-                        "scope": item.scope,
-                        "chat_id": item.chat_id,
-                        "thread_id": parse_thread_id_from_conversation_key(item.conversation_key),
-                        "label": item.muse_session_title,
-                    }
-                )
-            except ValueError:
-                continue
-            found.setdefault(
-                route.route_id, {**route.model_dump(mode="json"), "source": "im_binding"}
-            )
+                if route.account_id in (None, ctx.router.account_id):
+                    add_candidate(route.model_dump(), ctx.router.account_id, "push_route")
+        for ctx in accounts.open_contexts():
+            for item in await ctx.store.list_bindings():
+                if item.channel not in IM_CHANNELS or not ctx.router.owns_channel(item.channel):
+                    continue
+                add_candidate({
+                    "channel": item.channel, "scope": item.scope, "chat_id": item.chat_id,
+                    "thread_id": parse_thread_id_from_conversation_key(item.conversation_key), "label": item.muse_session_title,
+                }, ctx.router.account_id, "im_binding")
         return {"candidates": list(found.values())}
 
     @api.post("/{group_id}/outputs")
@@ -227,10 +218,10 @@ def create_group_chat_router(
         return await manager.deliver_message(group_id, message_id, body.binding_ids)
 
     @router.get("/api/groups/{group_id}/events", dependencies=[Depends(require_stream_admin)])
-    async def events(group_id: str):
+    async def events(group_id: str, request: Request):
         await manager.get_group(group_id)
         return StreamingResponse(
-            _stream(manager, group_id),
+            session_stream(request, _stream(manager, group_id)),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",

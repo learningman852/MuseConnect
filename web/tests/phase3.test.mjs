@@ -3,7 +3,65 @@ import assert from "node:assert/strict";
 import {
   FAILOVER_STRATEGIES, failoverChanged, normalizeFailover, parseQuotaThreshold, togglePoolMember,
 } from "../src/lib/failover.ts";
-import { backupDownloadPath } from "../src/lib/api.ts";
+import { backupDownloadPath, createApi, login, logout, session } from "../src/lib/api.ts";
+
+test("console sends password only on login and scopes bot and proxy changes to the target", async (context) => {
+  const calls = [];
+  context.mock.method(globalThis, "fetch", async (url, options) => {
+    calls.push({ url, ...options });
+    return Response.json({ ok: true });
+  });
+  await login("operator", "test password", false);
+  await session();
+  const api = createApi("default");
+  await api.bindBot("second", "bot-secret");
+  await api.setNode("second", "Tokyo");
+  await api.setNode("second", null);
+  await logout();
+  assert.deepEqual(calls.map((call) => call.url), [
+    "/api/auth/login", "/api/auth/session", "/api/accounts/second/telegram-bot",
+    "/api/proxy/pool/second", "/api/proxy/pool/second", "/api/auth/logout",
+  ]);
+  for (const call of calls) {
+    assert.equal(call.headers.has("Authorization"), false);
+    if (call.method) assert.equal(call.headers.get("X-Muse-Console"), "1");
+  }
+  assert.deepEqual(JSON.parse(calls[0].body), { username: "operator", password: "test password", setup: false });
+  assert.ok(calls.slice(1).every((call) => !call.body?.includes("test password")));
+  assert.deepEqual(JSON.parse(calls[2].body), { bot_token: "bot-secret" });
+  assert.deepEqual(JSON.parse(calls[3].body), { node: "Tokyo", manual: true });
+  assert.deepEqual(JSON.parse(calls[4].body), { mode: "auto" });
+});
+
+test("scopes batch operations and keeps the subscription out of URLs", async (context) => {
+  const calls = [];
+  context.mock.method(globalThis, "fetch", async (url, options) => {
+    calls.push([url, JSON.parse(options.body)]);
+    return Response.json({ ok: true });
+  });
+  const api = createApi("default");
+  await api.batchAccounts(["second"], "verify");
+  await api.bindNodes({ second: "Tokyo" });
+  await api.setNode("second", null, { sticky: false, pool: ["Tokyo"] });
+  await api.setSubscription("https://example.invalid/private");
+  await api.setSubscription(null);
+  await api.checkWatchdog();
+  const control = { bot: "default", admin: "20", pool: ["second"], minimum: 25, alerts: true };
+  await api.moveAccounts(["second"], "备用");
+  await api.saveTelegramControl(control);
+  await api.testTelegramControl();
+  assert.deepEqual(calls, [
+    ["/api/account-batch", { ids: ["second"], action: "verify" }],
+    ["/api/proxy/bindings", { bindings: { second: "Tokyo" } }],
+    ["/api/proxy/pool/second", { mode: "auto", sticky: false, pool: ["Tokyo"] }],
+    ["/api/proxy/subscription", { url: "https://example.invalid/private" }],
+    ["/api/proxy/subscription", { reset: true }],
+    ["/api/watchdog/check", {}],
+    ["/api/account-group", { ids: ["second"], group: "备用" }],
+    ["/api/telegram-control", control],
+    ["/api/telegram-control/test", {}],
+  ]);
+});
 
 test("normalizes failover policy defaults and invalid fields", () => {
   assert.deepEqual(normalizeFailover(undefined), {

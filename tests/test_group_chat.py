@@ -512,6 +512,21 @@ async def test_private_direct_and_thread_scoping(room):
     assert room.h.telegram.sent[-1].thread_id == "7"
 
 
+async def test_telegram_group_is_scoped_to_bot_and_topic(room):
+    key = await pair(room)
+    room.h.settings.telegram_account_bots = f"default=first;{key}=second"
+    room.h.telegram.account_ids = ["default", key]
+    await bind(room, "-100", channel="telegram", account_id=key, thread_id="7", inbound_trigger="always")
+    message = inbound("讨论", channel="telegram", scope="group", chat_id="-100", thread_id="7")
+    assert not await room.manager.handle_inbound(message)
+    assert await room.manager.handle_inbound(message.model_copy(update={"account_id": key}))
+    await finish(room)
+    assert room.h.telegram.sent and all(item.account_id == key and item.thread_id == "7" for item in room.h.telegram.sent)
+    room.h.telegram.account_ids = ["default"]
+    output = (await room.manager.get_group(room.gid)).outputs[0]
+    assert not (await room.manager.test_output(room.gid, output.binding_id))["ok"]
+
+
 async def test_binding_uniqueness_route_normalization_and_candidates(room):
     c = room.client
     url = room.url + "/outputs"

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import json
+import sqlite3
 import weakref
 from datetime import timedelta
 from pathlib import Path
@@ -76,7 +77,7 @@ async def test_watcher_stop_during_startup_poll_never_creates_orphan_task(settin
 
 
 @pytest.mark.parametrize("outcome", ["error", "cancel"])
-async def test_watcher_failed_startup_never_creates_background_task(
+async def test_background_first_poll_can_be_cancelled_or_restarted(
     settings, store, monkeypatch, outcome
 ):
     gateway = MockMuseGateway(settings)
@@ -91,17 +92,21 @@ async def test_watcher_failed_startup_never_creates_background_task(
             raise RuntimeError("poll failed")
 
     monkeypatch.setattr(watcher, "poll_once", failing_poll)
-    starting = asyncio.create_task(watcher.start())
-    await entered.wait()
+    await watcher.start()
+    await asyncio.wait_for(entered.wait(), timeout=2)
+    task = watcher._task
+    assert task is not None and not task.done()
     if outcome == "cancel":
-        starting.cancel()
-        release.set()
-        with pytest.raises(asyncio.CancelledError):
-            await starting
+        await watcher.stop()
+        assert task.cancelled()
     else:
         release.set()
         with pytest.raises(RuntimeError):
-            await starting
+            await task
+        monkeypatch.setattr(watcher, "poll_once", AsyncMock())
+        await watcher.start()
+        assert watcher._task is not task
+        await watcher.stop()
     assert watcher._task is None
     assert watcher._starting is False
     await asyncio.sleep(0.02)
@@ -160,7 +165,7 @@ async def test_store_migration_creates_indexes_and_records_schema_version(tmp_pa
     first = StateStore(path)
     await first.initialize()
     version = (await first.conn.execute_fetchall("PRAGMA user_version"))[0][0]
-    assert version == 1
+    assert version == 2
     indexes = {
         row[0]
         for row in await first.conn.execute_fetchall(
@@ -177,9 +182,49 @@ async def test_store_migration_creates_indexes_and_records_schema_version(tmp_pa
     second = StateStore(path)
     await second.initialize()
     try:
-        assert (await second.conn.execute_fetchall("PRAGMA user_version"))[0][0] == 1
+        assert (await second.conn.execute_fetchall("PRAGMA user_version"))[0][0] == 2
+        columns = await second.conn.execute_fetchall("PRAGMA table_info(group_output_bindings)")
+        assert "account_id" in {column[1] for column in columns}
     finally:
         await second.close()
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+async def test_store_migration_recovers_partial_ddl_and_rolls_back(tmp_path, interrupted):
+    from muse_connect.store import SCHEMA_SQL
+
+    path = tmp_path / "upgrade.db"
+    database = sqlite3.connect(path)
+    database.executescript(SCHEMA_SQL)
+    database.execute("PRAGMA user_version=1")
+    database.execute("INSERT INTO group_chats(group_id,name,created_at,updated_at) VALUES('g','name','1','1')")
+    database.execute("INSERT INTO group_output_bindings(binding_id,group_id,route_id,channel,scope,chat_id,created_at) "
+                     "VALUES('b','g','route','telegram','group','123','1')")
+    if interrupted:
+        database.execute("ALTER TABLE group_output_bindings ADD COLUMN account_id TEXT")
+    database.commit()
+    database.close()
+
+    class Interrupted(StateStore):
+        async def _migrate(self):
+            await super()._migrate()
+            raise RuntimeError("interrupted")
+
+    with pytest.raises(RuntimeError, match="interrupted"):
+        await Interrupted(path).initialize()
+    database = sqlite3.connect(path)
+    assert database.execute("PRAGMA user_version").fetchone() == (1,)
+    assert ("account_id" in {row[1] for row in database.execute("PRAGMA table_info(group_output_bindings)")}) == interrupted
+    database.close()
+    for _attempt in range(2):
+        store = StateStore(path)
+        await store.initialize()
+        try:
+            assert (await store.conn.execute_fetchall("PRAGMA user_version"))[0][0] == 2
+            result = await store.conn.execute_fetchall("SELECT chat_id, account_id FROM group_output_bindings")
+            assert [tuple(row) for row in result] == [("123", None)]
+        finally:
+            await store.close()
 
 
 async def test_activity_pruning_is_batched_but_reads_keep_latest_thousand(tmp_path):
@@ -377,7 +422,8 @@ async def test_account_engine_lease_blocks_remove_and_proxy_listener_unregisters
     try:
         key = await accounts.save({"cookie": "demo-user-b"})
         workspace = accounts._open[key]
-        assert workspace.proxy_listener in proxy._callbacks
+        assert workspace.proxy_listener in workspace.proxy_manager._callbacks
+        assert workspace.proxy_listener not in proxy._callbacks
         reload_proxy = AsyncMock()
         workspace.context.muse.reload_proxy = reload_proxy
         await workspace.proxy_listener(proxy.config)
@@ -393,6 +439,7 @@ async def test_account_engine_lease_blocks_remove_and_proxy_listener_unregisters
 
         listener = workspace.proxy_listener
         await accounts.remove(key)
+        assert listener not in workspace.proxy_manager._callbacks
         assert listener not in proxy._callbacks
         assert key not in accounts._open
     finally:

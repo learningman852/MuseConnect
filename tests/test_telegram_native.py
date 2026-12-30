@@ -311,10 +311,15 @@ async def test_manual_sync_sets_default_group_admin_and_menu_button(bot) -> None
     ]
     for menu in admins:
         assert [row["command"] for row in menu["commands"]] == user_commands + [
+            "menu",
             "approve",
             "proxy",
             "sync",
             "push",
+            "accounts",
+            "quota",
+            "best",
+            "ask",
         ]
         assert all(
             re.fullmatch(r"[a-z0-9_]{1,32}", row["command"])
@@ -663,6 +668,11 @@ async def native(bot) -> AsyncIterator[Harness]:
     finally:
         await adapter.stop()
         await store.close()
+
+
+async def test_ignore_commands_addressed_to_another_bot(native: Harness) -> None:
+    await native.adapter._handle_message(_message("/help@OtherBot", chat_id=-100))
+    assert not native.api.payloads("sendMessage")
 
 
 async def test_topic_isolation_quote_context_and_threaded_delivery(

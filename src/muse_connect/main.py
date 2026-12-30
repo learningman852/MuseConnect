@@ -131,15 +131,13 @@ class ChannelLifecycleManager:
 
                 return QQBotAdapter(self.settings, proxy_manager=self.proxy_manager)
             case ChannelType.TELEGRAM:
-                from muse_connect.channels.telegram import (
-                    MultiTelegramAdapter,
-                    TelegramAdapter,
-                )
+                from muse_connect.channels.telegram import TelegramAdapter
 
-                bots = self.settings.telegram_bots()
-                if len(bots) > 1 or (bots and "default" not in bots):
+                if self.settings.telegram_account_bots.strip():
+                    from muse_connect.channels.telegram import MultiTelegramAdapter
+
                     return MultiTelegramAdapter(
-                        self.settings, bots, proxy_manager=self.proxy_manager
+                        self.settings, self.settings.telegram_bots(), proxy_manager=self.proxy_manager
                     )
                 return TelegramAdapter(self.settings, proxy_manager=self.proxy_manager)
             case ChannelType.FEISHU:
@@ -257,7 +255,7 @@ class ChannelLifecycleManager:
         results = await asyncio.gather(
             *(self.sync_channel(ct, start_now=start_now) for ct in IM_CHANNELS),
             return_exceptions=True)
-        for channel_type, outcome in zip(IM_CHANNELS, results):
+        for channel_type, outcome in zip(IM_CHANNELS, results, strict=True):
             if isinstance(outcome, BaseException) and not isinstance(
                 outcome, asyncio.CancelledError
             ):
@@ -453,6 +451,7 @@ def build_runtime(settings: Settings) -> FastAPI:
             if not settings_listener_registered:
                 settings_manager.add_change_listener(channel_manager.on_settings_changed)
                 settings_listener_registered = True
+            stack.push_async_callback(router.stop_outbox_worker)
             stack.push_async_callback(watcher.stop)
             watcher.poll_interval = max(0.5, settings.muse_watch_interval_sec)
             # Startup decoupling: console + primary watcher/outbox come up
@@ -472,12 +471,17 @@ def build_runtime(settings: Settings) -> FastAPI:
                         _LOG.warning(
                             "startup %s failed (%s); continuing",
                             name, type(exc).__name__)
-                await asyncio.gather(
-                    _guarded("account_proxy", account_proxy.initialize()),
+                bound = account_proxy.enabled
+                if bound:
+                    await _guarded("account_proxy", account_proxy.initialize())
+                services = [
                     _guarded("muse_connect", muse.connect()),
                     _guarded("channels", channel_manager.sync_all(start_now=True)),
                     _guarded("accounts", _app.state.accounts.initialize()),
-                )
+                ]
+                if not bound:
+                    services.append(_guarded("account_proxy", account_proxy.initialize()))
+                await asyncio.gather(*services)
                 await _guarded(
                     "sync_watchers", _app.state.accounts.sync_watchers())
                 router.wake_outbox_worker()

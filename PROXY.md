@@ -37,30 +37,32 @@ route 规则按 inbound 精确分流到对应节点 outbound；vless outbound �
 单节点挂只影响绑它的账号
 （健康检查按账号报），sing-box 进程本身挂则绑定账号全部 fail-closed 报错。
 
-## 控制台前台手动改节点（2026-12-30 新增）
+## 控制台配置
 
-控制台左侧「系统」组「代理节点」标签页：逐账号显示当前节点/模式/健康状态，
-下拉选可用节点保存立即生效（重启 sing-box，启动失败自动回滚原绑定）；
-手动选的节点锁定 6 小时，watchdog 期间不自动换、只提醒；点「自动」
-切回 auto 模式并解除锁定。只显示节点名/地区，不回显凭据。
+控制台「Muse 工作台 → 账号管理」：点击账号卡片上的「代理节点」，可查看节点、模式和健康状态。
+「订阅与测速」仅接受可信、公网 HTTPS 的 Clash YAML 直链（不跟随跳转，最大 4 MiB）。订阅内容决定网络出口，不要使用不可信来源。控制台地址和缓存一起加密存入 `data/account-proxy/source.enc`，密钥为 `data/muse-cli/profiles.key`；备份时请一起保留。生成的 sing-box 运行配置含节点凭据，请保护数据目录。控制台来源优先于本地文件和环境 URL；「恢复服务端配置」可取消覆盖。若新来源缺少已绑定的节点，先为相关账号选择「恢复全局网络」，再导入。没有全局代理时此操作可能改为直连。
+
+「检测节点」检查已绑定账号；单节点测速通过临时 sing-box 测量到 muse.ai 的 HTTP 延迟，并非下载带宽。不会自动改绑。手动绑定和批量分配均为手动模式，附加 6 小时锁；锁过期不会自动转成自动模式。选择「自动」会解除锁定，按质量分选取候选节点，可优先保留当前健康节点。未勾选候选表示允许全部可用节点，已指定的候选失效时不会越界选择。质量分在进程内维护，刷新订阅后重置。绑定账号的网关和额度请求均使用独立节点，代理故障时不会回退到全局网络。
 
 ## 状态与健康检查 API（控制台登录后）
 
 - `GET /api/proxy/accounts`：节点列表（脱敏）+ 每账号当前节点/端口/健康状态
 - `POST /api/proxy/accounts/refresh`：重新导入订阅并重启 sing-box
 - `POST /api/proxy/accounts/test`：逐账号经其节点测 muse.ai 连通与延迟
+- `PUT /api/proxy/subscription`：提交 `url` 或 `{"reset":true}`，不会返回原地址
+- `POST /api/proxy/pool/test`：传 `node` 测单个节点或 `account_id` 测候选池
+- `PUT /api/proxy/pool/{id}`：`mode` 为 `manual`、`auto` 或 `global`，自动模式可传 `pool` 和 `sticky`
+- `POST /api/proxy/bindings`：`bindings` 为账号 ID 到节点名的映射，统一校验后重启一次
 
-## 部署步骤（线上那套，执行前先备份；本次未执行）
+## 部署步骤
 
 1. 确认本机装有 sing-box（`sing-box version`），没有先装并填 `SINGBOX_BIN`。
-2. 备份 `~/workspace/museconnect/app` 与 `.env`、`data`。
-3. 停服务，把 `app-multibot/src` 覆盖到 `app/src`（不动 `.env`/`data`），
-   确认 venv 有 PyYAML（`pip install pyyaml`，已写进 pyproject）。
-4. `.env` 加订阅来源 + `ACCOUNT_PROXY_NODES`（先绑 1 个账号试点）。
+2. 备份源码与 `.env`、`data`。
+3. 按 README 同步依赖和前端。Docker 部署时，sing-box 须在容器内可执行。
+4. 在控制台或 `.env` 设置订阅来源，先绑 1 个账号试点。
 5. 启动后查 `GET /api/proxy/accounts`，再 `POST /api/proxy/accounts/test`
    逐账号验证连通；私聊对应 bot 发一句确认回复正常。
-6. 试点没问题再给其余账号逐个绑节点；回滚：删掉 `ACCOUNT_PROXY_NODES`
-   一行重启即恢复全局代理，或恢复备份的 app 目录。
+6. 试点没问题再批量配置。回滚时在账号卡片选择「恢复全局网络」；仅删除环境变量不会取消已保存的控制台绑定。
 
 ## 注意
 

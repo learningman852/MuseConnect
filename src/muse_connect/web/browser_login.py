@@ -36,7 +36,6 @@ from muse_connect.web.login_window import (
 LOGIN_SECONDS = 300
 CHECK_INTERVAL = 1.0
 _LOCAL = {"localhost", "127.0.0.1", "::1", "testclient"}
-_WEAK_TOKENS = {"", "change-me-to-a-strong-random-token"}
 _TRUTHY = {"1", "true", "yes", "on"}
 _DESKTOP_MODES = ("chrome", "edge")
 _BROWSER_ENV = {
@@ -188,10 +187,7 @@ class BrowserLogins:
     def _embedded(
         self, request: HTTPConnection, public: str, launch: str, transport: str
     ) -> _Plan:
-        settings = self.accounts.service.settings
         local = _is_local(request)
-        if settings.admin_token in _WEAK_TOKENS:
-            return _Plan(error="请先设置独立的管理员令牌并重启服务。")
         if public == "docker" and not local:
             return _Plan(error="请通过 localhost 访问独立登录桌面。")
         if public == "embedded" and not local and not _is_https(request):

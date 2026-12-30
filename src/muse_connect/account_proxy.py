@@ -12,18 +12,23 @@ in views. Subscription cache and generated sing-box config are written 0600.
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import logging
 import os
-import re
+import socket
 import subprocess
+import tempfile
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 from urllib.parse import urlsplit
 
+import aiohttp
 import httpx
+from cryptography.fernet import Fernet
 
 logger = logging.getLogger(__name__)
 
@@ -217,14 +222,42 @@ def build_singbox_config(
     }
 
 
+def _public_socket(address: tuple) -> socket.socket:
+    family, kind, proto, _, target = address
+    ip = ipaddress.ip_address(target[0])
+    if not ip.is_global or ip.is_multicast or ip.is_reserved or ip.is_loopback or ip.is_link_local:
+        raise OSError("非公网地址")
+    return socket.socket(family, kind, proto)
+
+
+async def _download_subscription(url: str) -> str:
+    parsed = urlsplit(url)
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username is not None or parsed.fragment:
+        raise AccountProxyError("仅支持公网 HTTPS 订阅地址，不接受用户名、密码或片段。")
+    async with aiohttp.ClientSession(
+        connector=aiohttp.TCPConnector(socket_factory=_public_socket),
+        timeout=aiohttp.ClientTimeout(total=25), trust_env=False, auto_decompress=False,
+        headers={"User-Agent": "clash.meta", "Accept-Encoding": "identity"},
+    ) as client, client.get(url, allow_redirects=False) as response:
+        if response.status != 200:
+            raise AccountProxyError("订阅下载失败，请使用无需跳转的直接地址。")
+        content = bytearray()
+        async for chunk in response.content.iter_chunked(65536):
+            content.extend(chunk)
+            if len(content) > 4 * 1024 * 1024:
+                raise AccountProxyError("订阅超过 4 MiB。")
+        return content.decode("utf-8-sig")
+
+
 def _write_private(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd, temporary = tempfile.mkstemp(dir=path.parent)
     try:
-        os.write(fd, text.encode())
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as output:
+            output.write(text)
+        os.replace(temporary, path)
     finally:
-        os.close(fd)
-    os.chmod(path, 0o600)
+        Path(temporary).unlink(missing_ok=True)
 
 
 @dataclass
@@ -251,9 +284,12 @@ class AccountProxyManager:
         self._nodes: dict[str, ProxyNode] = {}
         self._ports: dict[str, int] = {}  # account_id -> local port
         self._health: dict[str, _Health] = {}
+        self.operations = asyncio.Lock()
+        self._probe_lock = asyncio.Lock()
         self._proc: Any = None
         self._load_error = ""
         self._loaded_at = 0.0
+        self.source_cipher: Callable[..., Fernet] | None = None
         # Per-account proxy pool: {account:{mode,pool,current,sticky}}
         self._pools: dict[str, dict[str, Any]] = {}
         self._pools_loaded = False
@@ -267,7 +303,9 @@ class AccountProxyManager:
         base = dict(self._settings.account_proxy_bindings())
         self._load_pools()
         for account_id, cfg in self._pools.items():
-            if cfg.get("current"):
+            if cfg.get("mode") == "global":
+                base.pop(account_id, None)
+            elif cfg.get("current"):
                 base[account_id] = cfg["current"]
         return base
 
@@ -304,9 +342,15 @@ class AccountProxyManager:
         cfg = self.pool_config(account_id)
         pool = [n for n in cfg.get("pool") or []
                 if n in self._nodes and self._nodes[n].usable]
-        if pool:
+        if cfg.get("pool"):
             return pool
-        return [n.name for n in self._nodes.values() if n.usable]
+        return self.usable_nodes()
+
+    def usable_nodes(self) -> list[str]:
+        return [node.name for node in self._nodes.values() if node.usable]
+
+    def pool_revision(self, account_id: str) -> tuple[float, dict[str, Any]]:
+        return self._loaded_at, self.pool_config(account_id)
 
     # A node picked by hand in the console is respected by the watchdog
     # auto-swap for this long (watchdog checks manual_lock_until).
@@ -323,11 +367,20 @@ class AccountProxyManager:
         does not swap it away. If sing-box fails to stay up with the new
         selection, the previous binding is restored and an error raised.
         """
-        self._load_pools()
-        previous = dict(self._pools.get(account_id) or {})
         cfg = self.pool_config(account_id)
+        if mode == "global" and node is None and manual is False and pool is None and sticky is None:
+            cfg.update(mode="global", current="", manual_lock_until=None)
+            self._apply_pools({account_id: cfg})
+            return self.pool_view(account_id)
+        if (mode not in (None, "manual", "auto") or not isinstance(manual, bool)
+                or (sticky is not None and not isinstance(sticky, bool))
+                or (node is not None and (not isinstance(node, str) or not node or mode == "auto"))
+                or (manual and not node)):
+            raise AccountProxyError("节点策略无效。")
         if pool is not None:
-            cfg["pool"] = [n for n in pool if n in self._nodes]
+            if not isinstance(pool, list) or any(not isinstance(name, str) or name not in self._nodes or not self._nodes[name].usable for name in pool):
+                raise AccountProxyError("候选池包含不可用节点。")
+            cfg["pool"] = list(dict.fromkeys(pool))
         if sticky is not None:
             cfg["sticky"] = bool(sticky)
         if node:
@@ -335,32 +388,58 @@ class AccountProxyManager:
                 raise AccountProxyError(f"节点「{node}」不存在或不可用。")
             cfg["current"] = node
             cfg["mode"] = "manual"
-            self.quality.sticky[account_id] = node
             if manual:
                 cfg["manual_lock_until"] = time.time() + self.MANUAL_LOCK_SECONDS
         if mode in ("auto", "manual"):
             cfg["mode"] = mode
             if mode == "auto":
                 cfg.pop("manual_lock_until", None)
-        self._pools[account_id] = cfg
-        self._save_pools()
-        if cfg["mode"] == "auto":
-            self._auto_pick(account_id)
-        self.start()
-        if self.enabled and self._selected():
-            # sing-box must survive startup; a dead process means the new
-            # config is bad. Roll back to the previous binding.
-            time.sleep(0.6)
-            if self._proc is None or self._proc.poll() is not None:
-                if previous:
-                    self._pools[account_id] = previous
-                else:
-                    self._pools.pop(account_id, None)
-                self._save_pools()
-                self.start()
-                raise AccountProxyError(
-                    "sing-box 启动失败，已回滚到原节点绑定。")
+        self._apply_pools({account_id: cfg})
         return self.pool_view(account_id)
+
+    def bind_nodes(self, bindings: dict[str, str]) -> None:
+        changes = {}
+        for key, name in bindings.items():
+            if not isinstance(name, str) or name not in self._nodes or not self._nodes[name].usable:
+                raise AccountProxyError("分配中包含不可用节点，请重新选择。")
+            changes[key] = dict(self.pool_config(key), current=name, mode="manual",
+                                manual_lock_until=time.time() + self.MANUAL_LOCK_SECONDS)
+        self._apply_pools(changes)
+
+    def _apply_pools(self, changes: dict[str, dict[str, Any]], *, repick: bool = True) -> None:
+        previous = self._pools.copy()
+        previous_sticky = self.quality.sticky.copy()
+        try:
+            self._pools.update(changes)
+            for account_id, cfg in changes.items():
+                if repick and cfg["mode"] == "auto":
+                    if not self._auto_pick(account_id):
+                        raise AccountProxyError("没有可用的候选节点。")
+                elif cfg.get("current"):
+                    self.quality.sticky[account_id] = cfg["current"]
+                else:
+                    self.quality.sticky.pop(account_id, None)
+        except AccountProxyError:
+            self._pools = previous
+            self.quality.sticky = previous_sticky
+            raise
+        try:
+            self._save_pools()
+            self._restart_checked()
+        except (AccountProxyError, OSError, ValueError, KeyError, TypeError, AttributeError):
+            self._pools = previous
+            self.quality.sticky = previous_sticky
+            try:
+                self._save_pools()
+                self._restart_checked()
+            except (AccountProxyError, OSError, ValueError, KeyError, TypeError, AttributeError):
+                raise AccountProxyError("节点切换失败，恢复服务失败，请检查 sing-box 和配置目录。") from None
+            raise AccountProxyError("sing-box 启动失败，已回滚到原节点绑定。") from None
+        for key in changes:
+            self._health.pop(key, None)
+
+    def restore_pool(self, account_id: str, previous: dict[str, Any]) -> None:
+        self._apply_pools({account_id: previous}, repick=False)
 
     def _auto_pick(self, account_id: str) -> str | None:
         cfg = self.pool_config(account_id)
@@ -369,11 +448,12 @@ class AccountProxyManager:
             return None
         if cfg.get("sticky") and cfg.get("current") in candidates:
             self.quality.sticky[account_id] = cfg["current"]
+        else:
+            self.quality.sticky.pop(account_id, None)
         best = self.quality.pick(account_id, candidates)
         if best and best != cfg.get("current"):
             cfg["current"] = best
             self._pools[account_id] = cfg
-            self._save_pools()
             logger.info("proxy pool auto-pick %s -> %s", account_id, best)
         return best
 
@@ -383,32 +463,47 @@ class AccountProxyManager:
         if node is None or not node.usable:
             return {"node": node_name, "ok": False, "latency_ms": None,
                     "detail": "节点不存在或不可用"}
-        port = 18901
+        async with self._probe_lock:
+            return await self._probe_node(node, timeout)
+
+    async def _probe_node(self, node: ProxyNode, timeout: float) -> dict[str, Any]:
+        node_name = node.name
+        port = next(number for number in range(18901, 65536) if number not in self._ports.values())
         config = build_singbox_config(
             [("test", port, node)], detour_url=self._detour_url())
         cfg_path = self._dir / "singbox-test.json"
         _write_private(cfg_path, json.dumps(config, ensure_ascii=False))
         binary = (getattr(self._settings, "singbox_bin", "") or "sing-box").strip()
-        proc = self._runner([binary, "run", "-c", str(cfg_path)],
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        started = time.perf_counter()
+        proc = None
+        latency = 0
         ok, detail = False, ""
         try:
+            proc = self._runner([binary, "run", "-c", str(cfg_path)],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             await asyncio.sleep(0.8)
+            if proc.poll() is not None:
+                raise AccountProxyError("测速代理启动失败")
+            started = time.perf_counter()
             async with self._client_factory(
                     proxy=f"http://127.0.0.1:{port}", trust_env=False,
                     timeout=timeout, follow_redirects=True) as client:
                 resp = await client.get("https://muse.ai/")
+            latency = max(1, int((time.perf_counter() - started) * 1000))
             ok = resp.status_code < 500
             detail = f"HTTP {resp.status_code}"
         except Exception as exc:
             detail = f"连接失败（{type(exc).__name__}）"
         finally:
-            if proc.poll() is None:
-                proc.terminate()
-                try: proc.wait(timeout=5)
-                except Exception: proc.kill()
-        latency = max(1, int((time.perf_counter() - started) * 1000))
+            try:
+                if proc is not None and proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        await asyncio.to_thread(proc.wait, timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        await asyncio.to_thread(proc.wait, timeout=5)
+            finally:
+                cfg_path.unlink(missing_ok=True)
         stat = self.quality.record(node_name, ok, latency if ok else 0)
         return {"node": node_name, "ok": ok, "latency_ms": latency if ok else None,
                 "detail": detail, "score": stat.score}
@@ -418,11 +513,7 @@ class AccountProxyManager:
         for name in self.pool_candidates(account_id):
             results.append(await self.test_node(name))
         cfg = self.pool_config(account_id)
-        if cfg.get("mode") == "auto":
-            picked = self._auto_pick(account_id)
-            self.start()
-        else:
-            picked = cfg.get("current")
+        picked = cfg.get("current")
         return {"account_id": account_id, "results": results,
                 "picked": picked, "pool": self.pool_view(account_id)}
 
@@ -450,6 +541,8 @@ class AccountProxyManager:
             "nodes": [n.view() for n in self._nodes.values()],
             "accounts": [self.pool_view(a) for a in accounts],
             "quality": self.quality.view(),
+            "source": self.source,
+            "loaded_at": self._loaded_at or None,
         }
 
     @property
@@ -458,7 +551,7 @@ class AccountProxyManager:
 
     @property
     def _dir(self) -> Path:
-        return self._settings.data_dir / "account-proxy"
+        return self._settings.data_dir / ("mock-account-proxy" if self._settings.muse_connect_mock else "account-proxy")
 
     def _detour_url(self) -> str:
         explicit = (getattr(self._settings, "account_proxy_detour", "") or "").strip()
@@ -486,37 +579,116 @@ class AccountProxyManager:
             self._load_error = f"{self._load_error}；{detail}" if self._load_error else detail
             logger.warning("extra proxy nodes import failed: %s", type(exc).__name__)
 
-    async def refresh_subscription(self) -> None:
-        """Import from file or URL; on failure fall back to the 0600 cache."""
-        text = ""
-        file_path = (getattr(self._settings, "airport_subscription_file", "") or "").strip()
-        url = (getattr(self._settings, "airport_subscription_url", "") or "").strip()
+    @property
+    def _override(self) -> Path:
+        return self._dir / "source.enc"
+
+    @property
+    def source(self) -> str:
+        if self._override.is_file():
+            return "console"
+        if self._settings.airport_subscription_file:
+            return "file"
+        if self._settings.airport_subscription_url:
+            return "env"
+        return "extra" if self._settings.account_proxy_extra_nodes_file else "none"
+
+    def _saved_source(self) -> dict[str, str]:
+        if not self._override.is_file():
+            return {}
+        if not self.source_cipher:
+            raise AccountProxyError("订阅密钥不可用。")
+        return json.loads(self.source_cipher().decrypt(self._override.read_bytes()))
+
+    async def _fetch(self, override: str) -> str:
+        if override:
+            return await _download_subscription(override)
+        file_path = self._settings.airport_subscription_file.strip()
+        if file_path:
+            return Path(file_path).expanduser().read_text(encoding="utf-8")
+        url = self._settings.airport_subscription_url.strip()
+        if not url:
+            return ""
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as client:
+            async with client.get(url, headers={"User-Agent": "clash.meta"}) as response:
+                response.raise_for_status()
+                return await response.text()
+
+    def _restart_checked(self) -> None:
+        self.start()
+        if self.enabled and self._selected():
+            time.sleep(0.6)
+            if self._proc is None or self._proc.poll() is not None:
+                raise AccountProxyError("sing-box 启动失败。")
+
+    def _commit_source(self, url: str, text: str, nodes: list[ProxyNode], live: bool) -> None:
+        previous = self._nodes, self._loaded_at, self._load_error
+        self._nodes = {node.name: node for node in nodes}
+        self._load_error = ""
+        self._merge_extra_nodes()
+        restarted = False
         try:
-            if file_path:
-                text = Path(file_path).expanduser().read_text(encoding="utf-8")
-            elif url:
-                async with self._client_factory(
-                    timeout=30.0, follow_redirects=True, trust_env=False
-                ) as client:
-                    resp = await client.get(url, headers={"User-Agent": "clash.meta"})
-                    resp.raise_for_status()
-                    text = resp.text
-            if text:
-                nodes = parse_clash_yaml(text)
+            if live or (url and self._override.is_file()):
+                if not any(node.usable for node in self._nodes.values()) and (url or self.enabled or text):
+                    raise AccountProxyError("订阅中没有可用节点。")
+                if any(name not in self._nodes or not self._nodes[name].usable for name in self.bindings.values()):
+                    raise AccountProxyError("新订阅缺少已绑定节点，请先调整绑定。")
+            if live:
+                restarted = self.enabled
+                self._restart_checked()
+            if url:
+                if not self.source_cipher:
+                    raise AccountProxyError("订阅密钥不可用。")
+                payload = json.dumps({"url": url, "yaml": text}, ensure_ascii=False).encode()
+                _write_private(self._override, self.source_cipher(create=True).encrypt(payload).decode())
+            elif text:
                 _write_private(self._dir / "subscription.yaml", text)
-                self._nodes = {n.name: n for n in nodes}
-                self._load_error = ""
-                self._loaded_at = time.time()
-                logger.info("airport subscription loaded: %d nodes", len(nodes))
-                self._merge_extra_nodes()
-                return
-        except Exception as exc:  # never log url/credentials
-            self._load_error = f"订阅导入失败（{type(exc).__name__}），尝试本地缓存"
+            if not url:
+                self._override.unlink(missing_ok=True)
+            self._loaded_at = time.time() if self._nodes else 0
+            self._health.clear()
+            self.quality.stats.clear()
+        except Exception:
+            self._nodes, self._loaded_at, self._load_error = previous
+            if restarted:
+                self._restart_checked()
+            raise
+
+    async def refresh_subscription(self, *, replace: str | None = None, live: bool = False) -> None:
+        saved = {}
+        try:
+            if replace is None:
+                saved = self._saved_source()
+            url = replace if replace is not None else saved.get("url", "")
+            text = await self._fetch(url)
+            if not text and (url or self._settings.airport_subscription_file or self._settings.airport_subscription_url):
+                raise AccountProxyError("订阅内容为空。")
+            if not text and not self._settings.account_proxy_extra_nodes_file and replace is None:
+                raise AccountProxyError("请先设置订阅来源。")
+            nodes = await asyncio.to_thread(parse_clash_yaml, text) if text else []
+            if text and not any(node.usable for node in nodes):
+                raise AccountProxyError("订阅中没有可用节点。")
+            commit = asyncio.create_task(asyncio.to_thread(self._commit_source, url, text, nodes, live))
+            try:
+                await asyncio.shield(commit)
+            except asyncio.CancelledError:
+                await commit
+                raise
+            return
+        except Exception as exc:
+            if live:
+                if isinstance(exc, AccountProxyError):
+                    raise
+                raise AccountProxyError("导入失败，请检查订阅、数据目录与代理服务。") from None
+            self._load_error = "订阅导入失败，尝试本地缓存"
             logger.warning("airport subscription import failed: %s", type(exc).__name__)
         cache = self._dir / "subscription.yaml"
+        if self._override.is_file():
+            cache = self._override
         if cache.is_file():
             try:
-                nodes = parse_clash_yaml(cache.read_text(encoding="utf-8"))
+                text = saved["yaml"] if cache == self._override else cache.read_text(encoding="utf-8")
+                nodes = parse_clash_yaml(text)
                 self._nodes = {n.name: n for n in nodes}
                 self._loaded_at = cache.stat().st_mtime
                 self._merge_extra_nodes()
@@ -532,9 +704,14 @@ class AccountProxyManager:
         base = int(getattr(self._settings, "account_proxy_port_base", 17901) or 17901)
         selected = []
         ordered = sorted(self.bindings.items(), key=lambda kv: (kv[0] != "default", kv[0]))
-        for idx, (account_id, node_name) in enumerate(ordered):
-            port = base + idx
-            self._ports[account_id] = port
+        available = (port for port in range(base, 65536) if port not in self._ports.values())
+        for account_id, node_name in ordered:
+            if account_id not in self._ports:
+                port = next(available, None)
+                if port is None:
+                    raise AccountProxyError("账号代理端口不足。")
+                self._ports[account_id] = port
+            port = self._ports[account_id]
             node = self._nodes.get(node_name)
             if node is None or not node.usable:
                 continue  # surfaced via status/resolver fail-closed
@@ -545,6 +722,7 @@ class AccountProxyManager:
         """(Re)start sing-box for currently selected nodes. No-op if unbound."""
         self.stop()
         if not self.enabled:
+            (self._dir / "singbox.json").unlink(missing_ok=True)
             return
         selected = self._selected()
         if not selected:
@@ -569,10 +747,11 @@ class AccountProxyManager:
                 proc.kill()
 
     async def initialize(self) -> None:
-        if not self.enabled or self._loaded_at:
-            return
-        await self.refresh_subscription()
-        self.start()
+        async with self.operations:
+            if self._loaded_at or (not self.enabled and self.source == "none"):
+                return
+            await self.refresh_subscription()
+            self.start()
 
     def close(self) -> None:
         self.stop()
@@ -632,20 +811,20 @@ class AccountProxyManager:
         if node_name:
             self.quality.record(node_name, bool(health.ok),
                                 health.latency_ms or 0)
-            cfg = self.pool_config(account_id)
-            stat = self.quality.stats.get(node_name)
-            if (cfg.get("mode") == "auto" and not health.ok and stat
-                    and stat.consecutive_fail >= 2):
-                # Failover: drop sticky, pick best remaining, restart.
-                self.quality.sticky.pop(account_id, None)
-                cfg["sticky"] = False
-                self._pools[account_id] = cfg
-                picked = self._auto_pick(account_id)
-                if picked and picked != node_name:
-                    logger.info("proxy pool failover %s %s->%s",
-                                account_id, node_name, picked)
-                    self.start()
         return self.account_status(account_id)
+
+    def failover(self, account_id: str) -> str | None:
+        cfg = self.pool_config(account_id)
+        if cfg["mode"] != "auto" or (cfg.get("manual_lock_until") or 0) > time.time():
+            return None
+        others = [name for name in self.pool_candidates(account_id) if name != cfg["current"]]
+        if not others:
+            return None
+        scores = {row["node"]: row["score"] for row in self.quality.view()}
+        target = max(others, key=lambda name: scores.get(name, 50))
+        cfg["current"] = target
+        self._apply_pools({account_id: cfg}, repick=False)
+        return target
 
     async def check_all_health(self) -> list[dict[str, Any]]:
         return list(await asyncio.gather(

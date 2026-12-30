@@ -42,7 +42,7 @@
   （fail-closed，不偷偷换出口 IP）。
 - 代理池：每账号 `data/account-proxy/pools.json` 存
   mode（manual/auto）/pool/current/sticky/manual_lock_until；
-  auto 模式按质量分选节点、连续失败自动 failover；
+  auto 模式按质量分选节点，只有另行启用自动恢复才会在持续离线后切换；
   manual 模式不自动换。订阅缓存与 sing-box 配置 0600，
   状态接口只露节点名/地区/协议/可用性。
 - API：`GET /api/proxy/accounts`、`POST /api/proxy/accounts/refresh`、
@@ -54,38 +54,35 @@
 - 合并注意：`account_proxy.py` 是纯新增文件，官方同名文件若出现需人工比对；
   gateway 的代理解析签名变化时同步改 resolver 调用处。
 
-## 3. 控制台左侧标签页：TG Bot / 代理节点管理
+## 3. 控制台：账号管理与登录
 
-- 为什么：加 bot、换节点以前只能改 `.env` / 配置文件重启；
-  现在控制台左侧「系统」组里有两个正式标签页，和内置标签同风格。
-- 实现：无前端源码，注入脚本 `web/static/account-manage-ui.js` +
-  `index.html` 一行 script。脚本把内置导航项克隆成「TG Bot」「代理节点」
-  两项插入系统组，点击切换 workspace 内容区（隐藏 React 的
-  `#workspace`、显示本地页面、同步面包屑与 aria-current）；
-  点内置标签或浏览器后退自动恢复。MutationObserver 保证 React
-  重渲染后标签仍在。桌面侧栏与移动抽屉都注入。
-- TG Bot 页：逐账号显示已配置 bot（@username/连接状态），填 token 保存；
+- 「Muse 工作台 → 账号管理」统一管理账号、分组、额度、分配、Bot 和节点。React 源码位于
+  `web/src/pages/cookie.tsx` 和 `web/src/components/console/account-connections.tsx`。
+  `GET /api/account-connections` 批量读取脱敏状态。已移除旧导航注入，不再修改构建产物。
+- Telegram Bot：逐账号显示已配置 bot（@username/连接状态），填 token 保存；
   接口 `GET/PUT /api/accounts/{id}/telegram-bot`：格式校验 + 与其他账号
   查重 + Telegram getMe 验证通过才保存，失败不落盘、不影响现有 bot；
   token 不回显、不进日志。保存走 RuntimeSettingsManager
-  （`telegram_account_bots` 密文字段，存 data DB KV），热重载重建
+  （`telegram_account_bots` 为敏感字段，存 data DB KV），热重载重建
   Telegram 渠道，重启后仍生效；设置页「恢复环境变量默认」回退 .env。
-- 代理节点页：逐账号显示当前节点/地区/模式/健康状态，下拉选可用节点
+- 代理节点：逐账号显示当前节点/地区/模式/健康状态，下拉选可用节点
   保存立即生效（重启 sing-box，启动失败自动回滚原绑定并报错）；
   手动选节点带 `manual:true`，后端钉 manual 模式并设
   `manual_lock_until`（6 小时），watchdog 锁定期间不自动换、只提醒；
   点「自动」切回 auto 并解除锁定。只显示节点名/地区，无凭据。
-- 主要文件：`web/static/account-manage-ui.js`（新增）、
-  `web/static/index.html`（script 一行）、`web/app.py`（两个接口）、
-  `core/settings_manager.py`（`account_bots` 密文字段）、
-  `account_proxy.py`（manual 锁定 + 回滚）。
-- 合并注意：**每次合并官方新版 static 必须保留 `account-manage-ui.js`
-  并在新 index.html 补 script 行**；官方若改导航 DOM 结构
-  （`nav.main-nav` / `.nav-group` / `#workspace` / `.breadcrumb-page`），
-  同步改注入脚本选择器。旧的右下角悬浮按钮脚本
-  （telegram-bot-ui.js / proxy-node-ui.js）已删除，不要恢复。
+- 控制台改用账号密码和 12 小时 HttpOnly 会话。NAS / Docker 启动前设置
+  `ADMIN_USERNAME` 和 `ADMIN_PASSWORD`；本机原生部署可在首次打开时创建管理员。
+  保留 `ADMIN_TOKEN` 给原有自动化脚本，前端不再保存它。详见 README。
 
-## 4. Watchdog（部署侧脚本，不在容器内）
+### Telegram 与群聊
+
+- 「Telegram 与通知」提供单管理员私聊和独立提问账号池，指令与配置见 MULTIBOT.md。普通私聊、群聊不自动切换账号。推送检测、手动发送及订阅来源按当前账号隔离，关闭主动推送后仍允许短期内的定向后续回复。
+- 数据库 schema 2 为群聊输出绑定增加可选的 `account_id`。原有绑定仍可用，新增绑定可选择收发 Bot，论坛话题和回流去重按 Bot 隔离。升级前请备份数据。
+
+## 4. Watchdog（内置巡检与原部署侧脚本）
+
+- 新增 `web/watchdog.py`：账号管理内可关闭、仅告警或自动恢复，默认关闭。每分钟读取已打开账号的网关状态；跳过休眠账号，登录失效或多个账号异常时只告警。单个自动模式账号连续离线 5 分钟先尝试重连，失败才在候选池内切换。全局每 10 分钟最多一次、每小时最多两次，记录跨重启保留。活动日志按账号 30 分钟节流。手动检查不换节点。
+- 原外部脚本可保留用于监测 NAS 存活，但不要同时运行两套换线逻辑。以下为原部署侧行为：
 
 - 账号持续断开 >5 分钟：单账号唤醒 worker 换代理节点
   （每小时至多 2 次、10 分钟节流）；多账号同时断开/ NAS 不可达只告警；
@@ -111,12 +108,14 @@
 
 ## 6. 合并官方新版流程要点
 
+- 更新检查、Compose 镜像和安装脚本默认指向 `learningman852/MuseConnect`。旧环境如仍指向其他仓库，只允许检查版本；在线更新不能代替人工合并上游。
+
 1. 备份：docker inspect、`.env`（600）、源码 tar、data tar；旧容器改名保留回滚。
 2. 以当前运行版本 tag 为基线、本地源码为一支、新版 tag 为另一支三方合并，
    只改本地动过的文件，官方新增文件直接进。
-3. 前端：官方 `web/` 构建新 static 替换，并保留第 3 节注入脚本与 script 行。
+3. 前端：合并本分支 `web/` 源码，再执行 `npm ci && npm run build`，与后端一起部署。
 4. 本地验证：compileall 全过；跑 tests（asyncio_mode=auto）；
    watcher 审批专用相关预期失败除外，其余修到与官方基线一致。
 5. 部署后验证：版本正确、全账号 connected、bot polling 全数、
-   日志有 approval-only polling 与 sing-box started、左侧两标签可打开。
+   日志有 approval-only polling 与 sing-box started、账号管理页可查看 Bot 与节点。
 6. 失败回滚：停新容器、旧容器改回名、源码目录换回，先恢复 bot 再排查。

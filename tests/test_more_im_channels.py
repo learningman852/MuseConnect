@@ -721,7 +721,7 @@ def test_web_app_exposes_new_webhook_routes_and_dockerfile_has_optional_ffmpeg(t
     install_sh = (root / "install.sh").read_bytes()
     assert b"\r" not in install_sh and b"MUSE_CONNECT_IMAGE_TAG" in install_sh
     compose = (root / "docker-compose.yml").read_text(encoding="utf-8")
-    assert "MUSE_CONNECT_IMAGE:-ghcr.io/znc15/museconnect" in compose
+    assert "MUSE_CONNECT_IMAGE:-ghcr.io/learningman852/museconnect" in compose
 
 
 def test_install_script_env_roundtrip_is_idempotent_for_special_tokens(tmp_path):

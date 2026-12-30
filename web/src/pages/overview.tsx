@@ -6,6 +6,7 @@ import {
 import { Button, ButtonLink } from "@/components/motion/button/base";
 import { Badge, Busy, PageHeading, Trouble, type Notify } from "@/components/console/primitives";
 import { quotaStale, remaining, type Accounts } from "@/components/console/accounts";
+import { Fleet } from "@/components/console/fleet";
 import { useResource, type Resource } from "@/hooks/use-resource";
 import { errorText, type ConsoleApi } from "@/lib/api";
 import { channelLabel, channelState, imChannels, imPlatforms } from "@/lib/channels";
@@ -201,9 +202,7 @@ function SettingsLink({ page, go, children }: { page: SettingsPage; go: GoToSett
 
 function ImOverview({ channels, api, notify, go }: { channels: ChannelStatuses; api: ConsoleApi; notify: Notify; go: GoToSettings }) {
   const cards = imChannels.filter((channel) => channel === "telegram" || channels.get(channel)?.enabled);
-  const disabled = imChannels.filter((channel) => !cards.includes(channel) && channels.has(channel));
-  const unreported = imChannels.filter((channel) => !cards.includes(channel) && !channels.has(channel));
-  const priority = (channel: ImChannel) => channels.get(channel)?.connected ? 0 : channels.get(channel)?.enabled ? 1 : 2;
+  const priority = (channel: ImChannel) => channel === "telegram" ? 0 : 1;
 
   return <section className="overview-channels" aria-labelledby="overview-channels-title">
     <header className="overview-channels-header">
@@ -214,12 +213,6 @@ function ImOverview({ channels, api, notify, go }: { channels: ChannelStatuses; 
       {cards.sort((a, b) => priority(a) - priority(b)).map((channel) => <ChannelCard key={channel} channel={channel}
         status={channels.get(channel)} action={channel === "telegram" && <TelegramCommandSync status={channels.get(channel)} api={api} notify={notify} />} />)}
     </div>
-    {([["未启用", disabled], ["未报告", unreported]] as const).map(([label, items]) => !!items.length && (
-      <div className="overview-channel-summary" key={label} aria-label={label}>
-        <span>{label}</span>
-        <ul>{items.map((channel) => <li key={channel} title={imPlatforms[channel].label}>{imPlatforms[channel].tag}</li>)}</ul>
-      </div>
-    ))}
   </section>;
 }
 
@@ -271,6 +264,7 @@ export function OverviewPage({ status, api, notify, go, accounts }: {
   status: Resource<Status>; api: ConsoleApi; notify: Notify; go: GoToSettings; accounts: Accounts;
 }) {
   const account = accounts.current;
+  const connections = useResource(api.connections);
   const [triggering, setTriggering] = useState<"proactive" | "approval" | null>(null);
   const [reconnecting, setReconnecting] = useState(false);
   const data = status.data;
@@ -286,6 +280,8 @@ export function OverviewPage({ status, api, notify, go, accounts }: {
 
   function refresh() {
     void status.refresh();
+    void connections.refresh();
+    void accounts.refresh();
     if (account?.cookie_present) void accounts.quota(account.id);
     if (missing.length) void settings.refresh();
   }
@@ -332,9 +328,12 @@ export function OverviewPage({ status, api, notify, go, accounts }: {
           <RefreshCw size={15} className={refreshing ? "motion-safe:animate-spin" : ""} />刷新
         </Button>
       </PageHeading>
+      <Fleet api={api} connections={connections} accounts={accounts} manage={() => go("cookie")} />
       {!!status.error && <Trouble retry={() => void status.refresh()}>{errorText(status.error, "读取网关状态失败。")}</Trouble>}
       {!data && status.loading && <Busy>正在读取网关状态</Busy>}
       {data && <>
+        <ImOverview channels={channels} api={api} notify={notify} go={go} />
+        <details className="compact-section"><summary>当前账号网关与系统能力</summary>
         <Gateway
           gateway={data.gateway}
           watcher={data.watcher}
@@ -344,8 +343,8 @@ export function OverviewPage({ status, api, notify, go, accounts }: {
           reconnecting={reconnecting}
           onReconnect={() => void reconnect()}
         />
-        <ImOverview channels={channels} api={api} notify={notify} go={go} />
         <Capabilities status={data} go={go} />
+        </details>
         {data.mock_mode && (
           <section className="mock-tools" aria-labelledby="mock-title">
             <div className="mock-title"><FlaskConical size={18} /><h2 id="mock-title">Mock 调试工具</h2></div>

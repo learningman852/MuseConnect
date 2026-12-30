@@ -13,7 +13,7 @@ TELEGRAM_ACCOUNT_BOTS=default=<小美的bot token>;<账号id>=<该账号bot toke
 - 原来的 `TELEGRAM_BOT_TOKEN` 继续有效：没写 default 时自动当 default 的 bot；
   只配单 bot 时行为与旧版完全一致。
 - 同一个 token 不能绑两个账号，配置错误会在启动检查里报错（不回显 token）。
-- 白名单仍共用：TELEGRAM_ADMIN_USERS / TELEGRAM_ALLOWED_USERS / TELEGRAM_ALLOWED_GROUPS。
+- 全局白名单：TELEGRAM_ADMIN_USERS / TELEGRAM_ALLOWED_USERS / TELEGRAM_ALLOWED_GROUPS。独立 Bot 的权限可在 TELEGRAM_ACCOUNT_CONFIGS 中进一步限制。
 
 ## 行为
 
@@ -26,22 +26,35 @@ TELEGRAM_ACCOUNT_BOTS=default=<小美的bot token>;<账号id>=<该账号bot toke
 
 ## 部署步骤（线上那套，执行前先备份）
 
-1. 备份 ~/workspace/museconnect/app 与 .env、data。
-2. 停服务后把 app-multibot/src 覆盖到 app/src（或整目录替换 app，保留 .env/data 不动）。
-3. 在 .env 加 TELEGRAM_ACCOUNT_BOTS（7 个账号各一个 bot token）。
-4. 先在控制台把 7 个 Muse 账号都登录好（账号 id 以控制台为准）。
-5. 启动服务，逐个 bot 私聊发一句测试，再各发 /push test 验证推送走各自 bot。
-6. 回滚：恢复备份的 app 目录并删掉 TELEGRAM_ACCOUNT_BOTS 一行，重启即可。
+现有实例请按 [NAS 升级与回滚](./NAS-UPGRADE.md) 操作。升级保留原 Bot 绑定和完整数据。不要同时启动两个轮询同一 Bot 的实例。不要删除原 TELEGRAM_ACCOUNT_BOTS 配置来回滚。
 
-## 控制台左侧标签页：TG Bot / 代理节点（2026-12-30 新增）
-- 控制台左侧「系统」组里「TG Bot」「代理节点」两个标签页（注入脚本
-  `web/static/account-manage-ui.js` + index.html 一行 script；无前端源码，
-  合并新版 static 时需保留这两处）。旧右下角悬浮按钮已移除。
-- TG Bot 页逐账号显示已配置 bot（@username/连接状态），填 token 保存；
+管理私聊的账号列表每页 6 个。可预览并确认检查当前页已打开的账号，或只重连离线账号。确认前后都会校验权限，不处理已恢复、休眠、缺失凭据或被移除的目标。验证、重连、额度刷新、设置修改和批量确认使用 5 分钟一次性按钮，离开页面或服务重启后请重新打开。巡检按现有状态提醒登录、断线、代理或额度异常，不会主动唤醒休眠账号。
+
+## 控制台：Muse 工作台 → 账号管理
+- 账号卡片直接显示 Telegram Bot 和代理节点。构建本分支 `web/` 即可，不需要注入脚本。
+- 点击 Telegram Bot 查看绑定状态、填写 token 并保存；
   接口 `GET/PUT /api/accounts/{id}/telegram-bot`：格式校验 + Telegram
   getMe 验证通过才保存，失败不落盘、不影响现有 bot；token 不回显。
-  保存走 RuntimeSettingsManager（`telegram_account_bots` 密文字段，
+  保存走 RuntimeSettingsManager（`telegram_account_bots` 敏感字段，
   存 data DB KV），热重载重建 Telegram 渠道，重启后仍生效；
   设置页「恢复环境变量默认」会回退到 .env 的 TELEGRAM_ACCOUNT_BOTS。
-- 代理节点页逐账号选节点保存立即生效，手动锁定 6 小时 watchdog 不自动换，
+- 点击同一张卡片的「代理节点」选择节点，保存立即生效，手动锁定 6 小时 watchdog 不自动换，
   「自动」解除锁定。详见 PROXY.md 与 CHANGES-LOCAL.md。
+
+## 管理私聊与群聊
+
+在「账号总览」「剩余额度」或「异常账号」点账号名称，详情卡会显示登录状态、周额度、重置时间（北京时间）、Bot 和代理状态。可单独验证登录、刷新额度、重连 Muse 网关，点「返回列表」回到原页。
+
+「切换节点」支持手动选取可用节点、按已有候选池自动选择或跟随全局网络。核对账号和目标后点「确认切换」。节点选择 5 分钟内有效，订阅或该账号的节点配置变化后请重新选择。手选节点进入手动模式并锁定 6 小时，切回自动可解除锁定。切换会重启共享的 sing-box 服务，其他账号可能短暂断连。
+
+私聊管理 Bot 发送 `/menu` 或 `/start` 即可打开按钮菜单。点「管理中心」返回首页。若 Telegram 的命令列表未更新，可发送 `/sync`；不影响输入 `/menu`。
+
+- **账号总览、剩余额度、异常账号、刷新状态**：每页 6 个账号。刷新状态只读取当前状态，剩余额度会向在线账号请求最新额度，翻页不会重复请求。
+- **智能提问**：回复 Bot 的输入提示，普通消息仍进原来的会话。只有最新提示有效，5 分钟后失效；发 `/menu` 可取消。仅支持文字。
+- **我的群聊**：仅显示这个 Bot 已启用的输出绑定（管理员本人私聊或白名单群），并检查所有成员账号权限。可查看最近 5 条消息。发言还需开启双向回流；回复输入提示后先预览，确认发送才会写入网页群聊并按群设置同步。预览后群聊变化需重新发起。切勿发送私密信息。
+- **消息通知、管理设置**：可切换巡检私聊提醒、测试私聊、打开当前 Bot 的推送菜单、设置智能提问最低周额度。改动直接保存。巡检需在网页开启；「测试私聊」只发给本人，推送菜单的「发送测试」会通知已配置的推送目标。
+
+- 「Telegram 与通知」上半部分为全局管理私聊，下半部分的推送配置、检测与手动发送跟随当前 Muse 账号。只有已保存的管理 Bot 与管理员私聊可使用 `/accounts`、`/quota`、`/best`、`/ask 问题`。管理员必须同时在全局和相应 Bot 管理员名单内；撤销权限后停止响应。停用管理私聊不关闭普通聊天和推送。
+- `/quota` 刷新有权限的在线账号。`/best` 与 `/ask` 仅使用明确选中的账号池（最多 50 个），使用 5 分钟内且未过重置时间的周额度，过期时先刷新。登录失效、未打开、离线、读取失败或低于下限的账号不参与。分组快捷选择只保存当时的账号，不会自动纳入新成员。
+- 巡检和管理私聊通知都开启时才发送巡检消息。同一账号持续异常每 30 分钟最多一次，恢复后另行提醒。手动检查不会触发群发或换线。管理私聊的「测试私聊」仅发给已保存的接收人。
+- 「群聊 → 输出绑定」可分别指定 Bot、群或私聊、论坛话题。打开「双向回流」后按触发方式进入网页群聊，斜杠命令不进入讨论。Telegram 隐私模式可能阻止 Bot 看到普通群消息，优先使用 @Bot。群聊输出与 `/push here` 是两套独立设置；不要把私密通知订阅到群里。

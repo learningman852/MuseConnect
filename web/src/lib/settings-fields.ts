@@ -276,7 +276,6 @@ export const settingsFields = {
     ...qqGroupTriggerFields,
   ],
   telegram: [
-    { key: "bot_token", label: "Bot Token", kind: "secret", wide: true },
     { key: "parse_mode", label: "消息格式", kind: "select", options: [["HTML", "HTML"], ["PLAIN", "纯文本（PLAIN）"]] },
     { key: "sync_commands", label: "启动时自动同步命令菜单", kind: "switch" },
     { key: "reactions_enabled", label: "启用消息回应", kind: "switch" },
@@ -438,7 +437,7 @@ export const settingsFields = {
     },
   ],
   update: [
-    { key: "repo", label: "GitHub 更新仓库", kind: "text", placeholder: "znc15/MuseConnect" },
+    { key: "repo", label: "GitHub 更新仓库（其他仓库仅检查版本）", kind: "text", placeholder: "learningman852/MuseConnect" },
     { key: "channel", label: "更新通道", kind: "select", options: [["stable", "正式版"], ["prerelease", "预览版"]] },
     { key: "check_interval_hours", label: "自动检查间隔（小时，0 仅手动）", kind: "number", min: 0, max: 168, integer: true },
     { key: "backup_keep", label: "更新前备份保留份数", kind: "number", min: 1, max: 30, integer: true },

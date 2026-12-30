@@ -101,9 +101,9 @@ def test_detect_deploy_mode_honors_override(
     assert (
         upgrade_command(expected)
         == {
-            "docker": "docker compose pull && docker compose up -d",
-            "git_source": "git pull origin main && uv sync && cd web && npm ci && npm run build",
-            "pip": "pip install -U muse-connect",
+            "docker": "git pull --ff-only https://github.com/learningman852/MuseConnect.git main && docker compose up -d --build",
+            "git_source": "git pull --ff-only https://github.com/learningman852/MuseConnect.git main && uv sync --frozen && cd web && npm ci && npm run build",
+            "pip": "pip install -U git+https://github.com/learningman852/MuseConnect.git@main",
         }[expected]
     )
 
@@ -185,7 +185,7 @@ async def test_update_checker_prerelease_channel_auth_and_assets(
     settings.update_channel = "prerelease"
     settings.update_github_token = "ghp_token"
     settings.update_webhook_url = "http://muse-updater:8080/v1/update"
-    url = "https://api.github.com/repos/znc15/MuseConnect/releases?per_page=10"
+    url = "https://api.github.com/repos/learningman852/MuseConnect/releases?per_page=10"
 
     def github(request: httpx.Request) -> httpx.Response:
         assert str(request.url) == url
@@ -215,7 +215,7 @@ async def test_update_checker_prerelease_channel_auth_and_assets(
     assert (result.channel, result.deploy_mode) == ("prerelease", "docker")
     assert result.latest_version == "0.9.5-rc1" and result.has_update is True
     assert result.webhook_configured is True and result.webhook_mode == "watchtower"
-    assert result.upgrade_command == "docker compose pull && docker compose up -d"
+    assert result.upgrade_command == upgrade_command("docker")
     assert [asset.name for asset in result.assets] == ["web.tar.gz"]
     assert result.assets[0].size == 2048 and result.assets[0].download_url == "https://x/1"
 
@@ -286,6 +286,10 @@ def test_backup_manager_hot_copies_sqlite_and_skips_media(
     _write_sqlite(data_dir / "profiles" / "profile-a" / "muse_connect.db", ["profile-a"])
     (settings.muse_config_dir).mkdir(parents=True, exist_ok=True)
     (settings.muse_config_dir / "profiles.key").write_bytes(b"key-material")
+    (data_dir / "account-proxy").mkdir()
+    (data_dir / "account-proxy/source.enc").write_bytes(b"encrypted")
+    (data_dir / "account-proxy/pools.json").write_text("{}")
+    (data_dir / "account-proxy/singbox.json").write_bytes(b"runtime only")
     (data_dir / "profiles" / "profile-a" / "media").mkdir(parents=True)
     (data_dir / "profiles" / "profile-a" / "media" / "video.mp4").write_bytes(b"x" * 4096)
     (data_dir / "profiles" / "profile-a" / "notes.json").write_text("{}", encoding="utf-8")
@@ -311,6 +315,8 @@ def test_backup_manager_hot_copies_sqlite_and_skips_media(
     assert manifest["deploy_mode"] in {"docker", "git_source", "pip"}
     assert "muse_connect.db" in members and "profiles/profile-a/muse_connect.db" in members
     assert "muse-cli/profiles.key" in members and ".env" in members
+    assert "account-proxy/source.enc" in members and "account-proxy/pools.json" in members
+    assert "account-proxy/singbox.json" not in members
     assert "profiles/profile-a/notes.json" in members
     assert not any("media/" in name for name in members)
     assert backup.size_bytes == path.stat().st_size
@@ -360,7 +366,7 @@ async def test_online_update_requires_webhook(
     assert status.state == "failed"
     assert status.deploy_mode == "docker"
     assert "UPDATE_WEBHOOK_URL" in (status.error or "")
-    assert "docker compose pull" in (status.error or "")
+    assert upgrade_command("docker") in (status.error or "")
     assert status.backup_id is None and manager.status.state == "failed"
     assert manager.backups.list_backups() == []
 
@@ -920,6 +926,16 @@ def test_extract_static_tarball_verifies_sha256_and_blocks_traversal(tmp_path: P
     assert (dest / "assets" / "app.js").read_bytes() == b"console.log(1)"
 
 
+async def test_other_update_sources_are_check_only(settings: Settings) -> None:
+    settings.update_check_repo = "znc15/MuseConnect"
+    settings.update_webhook_url = "https://example.invalid/webhook"
+    assert updater.detect_update_strategy(settings) == "manual"
+    manager = OnlineUpdateManager(settings, ProxyManager(settings))
+    result = await manager.start_update("0.11.9")
+    assert result.state == "failed" and "仅支持检查版本" in result.error
+    assert result.backup_id is None
+
+
 async def test_git_self_update_rejects_dirty_tree_and_applies_clean_release(
     settings: Settings, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -997,10 +1013,22 @@ async def test_git_self_update_rejects_dirty_tree_and_applies_clean_release(
 
     async def clean_cmd(args: list[str], **kwargs: Any) -> tuple[int, str]:
         commands.append(args)
+        if args[1] == "rev-parse":
+            return 0, "a" * 40
         if args[1:3] == ["symbolic-ref", "--quiet"]:
             return 0, "main"
         return 0, ""
 
+    async def divergent_cmd(args: list[str], **kwargs: Any) -> tuple[int, str]:
+        if args[1] == "merge-base":
+            return 1, ""
+        return await clean_cmd(args, **kwargs)
+
+    monkeypatch.setattr(manager, "_run_command", divergent_cmd)
+    divergent = await manager.start_update("0.10.2", create_backup=False)
+    assert divergent.state == "failed" and "快进" in divergent.error
+    assert not any(cmd[1] in ("checkout", "merge") for cmd in commands)
+    commands.clear()
     monkeypatch.setattr(manager, "_run_command", clean_cmd)
     scheduled: list[Callable[[], None]] = []
     monkeypatch.setattr(manager, "_schedule_restart", lambda: scheduled.append(lambda: restarted.append(True)))
@@ -1009,7 +1037,7 @@ async def test_git_self_update_rejects_dirty_tree_and_applies_clean_release(
     assert ok_status.target_version == "0.10.2"
     assert ok_status.backup_id is not None
     assert (static_dir / "index.html").read_bytes() == b"new-ui-0.10.2"
-    assert any(cmd[1:3] == ["fetch", "origin"] for cmd in commands)
+    assert any(cmd[1:] == ["fetch", "--no-tags", "https://github.com/learningman852/MuseConnect.git", "refs/tags/v0.10.2"] for cmd in commands)
     assert any(cmd[1:3] == ["merge", "--ff-only"] for cmd in commands)
     assert any(cmd[1:3] == ["sync", "--frozen"] for cmd in commands)
     assert len(scheduled) == 1

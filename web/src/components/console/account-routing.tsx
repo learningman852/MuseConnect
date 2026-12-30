@@ -85,14 +85,14 @@ function RoutingDialog({ initial, api, rows, close, saved, reload }: {
         </header>
         <div className="routing-fields">
           <ConsoleSelect label="服务账号" value={service} options={options(service, false)} onChange={setService} disabled={saving} />
-          <section>
-            <h3>IM 渠道</h3>
+          <details className="compact-section">
+            <summary>按渠道分配账号（独立 Telegram Bot 以账号绑定为准）</summary>
             <div className="routing-grid">
               {imChannels.map((ch) => <ConsoleSelect key={ch} label={imPlatforms[ch].label}
                 options={options(channels[ch])} value={channels[ch] ?? follow} disabled={saving}
                 onChange={(value) => setChannels({ ...channels, [ch]: value === follow ? undefined : value })} />)}
             </div>
-          </section>
+          </details>
           {!!keys.length && <section>
             <h3>API 密钥</h3>
             <div className="routing-grid">
@@ -103,7 +103,7 @@ function RoutingDialog({ initial, api, rows, close, saved, reload }: {
             </div>
           </section>}
           <section className="routing-failover">
-            <h3>故障转移与配额调度</h3>
+            <h3>API 故障转移与配额调度</h3>
             <label className="routing-toggle">
               <input type="checkbox" checked={failover.enabled} disabled={saving}
                 onChange={(event) => setFailover({ ...failover, enabled: event.target.checked })} />

@@ -60,7 +60,7 @@ const navGroups: ReadonlyArray<{
 ];
 
 const relatedPages = [
-  { href: "/push", label: "主动推送" },
+  { href: "/push", label: "Telegram 与通知" },
   { href: "/proxy", label: "网络代理" },
   { href: "/cookie", label: "账号管理" },
 ] as const;
@@ -544,6 +544,7 @@ function PlatformEditor({ api, platform, onSelect, channels, editor, notify }: {
   channels?: ChannelStatus[]; editor: Editor; notify: Notify;
 }) {
   const [syncingTg, setSyncingTg] = useState(false);
+  const [morePlatforms, setMorePlatforms] = useState(false);
   const { view, edits } = editor;
   const { label, protocol, icon: Icon } = imPlatforms[platform];
   const saved = readSection(view, platform);
@@ -588,7 +589,8 @@ function PlatformEditor({ api, platform, onSelect, channels, editor, notify }: {
           <span>已启用 {enabledCount} / {imChannels.length}</span>
         </div>
         <div className="settings-im-bar" role="group" aria-label="选择 IM 平台">
-          {imChannels.map((channel) => {
+          {imChannels.filter((channel) => morePlatforms || channel === "telegram" || platform === channel
+            || view.channels[channel].enabled || !!edits[channel]).map((channel) => {
             const meta = imPlatforms[channel];
             const state = channelState(
               channels?.find((status) => status.channel === channel)
@@ -612,6 +614,9 @@ function PlatformEditor({ api, platform, onSelect, channels, editor, notify }: {
               </Button>
             );
           })}
+          <Button variant="ghost" size="sm" aria-expanded={morePlatforms} onClick={() => setMorePlatforms(!morePlatforms)}>
+            {morePlatforms ? "收起其他平台" : "其他平台"}
+          </Button>
         </div>
       </div>
 
@@ -640,6 +645,7 @@ function PlatformEditor({ api, platform, onSelect, channels, editor, notify }: {
         }
       >
         <div id="settings-platform-editor" className="settings-stack-tight">
+          {platform === "telegram" && <p className="settings-proxy-note">请在「账号管理」中为每个 Muse 账号绑定或更换 Telegram Bot。此处设置渠道开关、权限和消息格式。</p>}
           <FieldTracks key={platform} section={platform} editor={editor} fields={primaryFields} />
           {onebotReverseUrl && (
             <EndpointAddress label="反向 WebSocket 地址" url={onebotReverseUrl} notify={notify} />
@@ -678,7 +684,8 @@ function RuntimeSummaryCard({ runtime }: { runtime?: SettingsView["runtime"] }) 
   const rows = [
     { label: "监听地址", value: `${runtime.host}:${runtime.port}`, mono: true },
     { label: "数据目录", value: runtime.data_dir, mono: true },
-    { label: "管理员令牌", value: runtime.has_admin_token ? "已配置" : "未配置（仅本机访问）", mono: false },
+    { label: "控制台登录", value: "账号和密码", mono: false },
+    { label: "自动化接口令牌", value: runtime.has_admin_token ? "已配置" : "未配置", mono: false },
     { label: "模拟模式", value: runtime.mock_mode ? "已开启" : "已关闭", mono: false },
   ];
   return (
@@ -752,7 +759,7 @@ export function SettingsPage({ api, notify, channels, onUpdated, onDirtyChange }
   const resource = useResource(api.getSettings);
   const view = resource.data;
   const [nav, setNav] = useState<NavId>("im");
-  const [platform, setPlatform] = useState<ImChannel>("qq");
+  const [platform, setPlatform] = useState<ImChannel>("telegram");
   const [edits, setEdits] = useState<SettingsEdits>({});
   const [operation, setOperation] = useState<Operation>();
   const [issue, setIssue] = useState<SettingIssue>();

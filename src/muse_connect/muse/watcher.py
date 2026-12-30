@@ -5,10 +5,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import sqlite3
-from time import monotonic
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from datetime import datetime, timedelta
+from time import monotonic
 from typing import TYPE_CHECKING, Any, Literal
 
 from muse_connect.core.diagnostics import failure_fields
@@ -108,6 +108,10 @@ class MuseWatcher:
 
     async def start(self) -> None:
         async with self._lifecycle_lock:
+            if self._task is not None and self._task.done():
+                if not self._task.cancelled() and self._task.exception():
+                    _LOG.warning("Restarting failed Muse watcher")
+                self._task = None
             if self._task is not None or self._starting:
                 return
             self._starting = True
@@ -268,7 +272,7 @@ class MuseWatcher:
                         "push.prepare_failed sid=%s seq=%s", sid, msg.seq)
                     safe = min(safe, msg.seq - 1)
                     break
-                if prepared is False:
+                if not self._delivery_accepted(prepared):
                     safe = min(safe, msg.seq - 1)
                     break
                 rows = list(prepared or [])
@@ -302,7 +306,7 @@ class MuseWatcher:
 
     async def _poll_bound_sessions(self, *, include_quoted: bool, push_enabled: bool) -> None:
         watch_bound = bool(
-            self._should_watch_bound_sessions and self._should_watch_bound_sessions()
+            push_enabled and self._should_watch_bound_sessions and self._should_watch_bound_sessions()
         )
         direct = self._followup_cursors() if self._followup_cursors else {}
         self._bound_tick += 1
@@ -433,12 +437,13 @@ class MuseWatcher:
             )
             push_enabled = True if self._is_push_enabled is None else bool(self._is_push_enabled())
             if not push_enabled:
-                # Push off => watcher off: skip polling entirely instead of
-                # consuming the event stream without forwarding (that burned
-                # ~19GB/day/account in long-poll traffic). Cursor is NOT
-                # advanced; on re-enable the main cursor is snapshotted to
-                # latest below so stale events are not replayed as a flood.
                 self._push_was_disabled = True
+                direct = self._followup_cursors() if self._followup_cursors else {}
+                if None in direct:
+                    self.main_last_seq = max(self.main_last_seq or 0, direct[None])
+                    await self._poll_main(include_quoted=True, push_enabled=False)
+                if any(session is not None for session in direct):
+                    await self._poll_bound_sessions(include_quoted=True, push_enabled=False)
                 now = monotonic()
                 if now - self._push_disabled_warned_at >= 300:
                     self._push_disabled_warned_at = now

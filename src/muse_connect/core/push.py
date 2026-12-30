@@ -32,7 +32,8 @@ def make_route_id(
 
 
 def parse_thread_id_from_conversation_key(conversation_key: str) -> str | None:
-    _, marker, thread_id = conversation_key.rpartition(":topic:")
+    route, _, _ = conversation_key.partition(":acct:")
+    _, marker, thread_id = route.rpartition(":topic:")
     return thread_id if marker and thread_id and ":" not in thread_id else None
 
 
@@ -316,7 +317,7 @@ class PushConfigManager:
             account_id: str | None = None,
         ) -> None:
             targets.setdefault(
-                (channel, scope, chat_id, thread_id, account_id),
+                (channel, scope, chat_id, thread_id, account_id or self.account_id),
                 dict(
                     channel=channel,
                     scope=scope,
@@ -331,6 +332,7 @@ class PushConfigManager:
         for route in config.routes:
             if (
                 route.enabled
+                and route.account_id in (None, self.account_id)
                 and route.channel in active
                 and (only_route_ids is None or route.route_id in only_route_ids)
             ):

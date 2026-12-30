@@ -337,6 +337,7 @@ def test_backup_complete_redacted_and_restore_round_trip(
     (settings.muse_config_dir / "profiles.key").write_bytes(b"key")
     (settings.muse_config_dir / "other.txt").write_text("other", encoding="utf-8")
     (data / "acp_threads.json").write_text('{"local": {}}', encoding="utf-8")
+    (data / "console-admin.json").write_text("admin-fixture", encoding="utf-8")
     (data / "acp_sessions").mkdir(parents=True)
     (data / "acp_sessions" / "s1.json").write_text("{}", encoding="utf-8")
     (data / "compat_files").mkdir(parents=True)
@@ -351,6 +352,7 @@ def test_backup_complete_redacted_and_restore_round_trip(
     members = _zip_members(manager.resolve_backup_path(full.backup_id))
     manifest = json.loads(members["manifest.json"])
     assert manifest["include_secrets"] is True and full.include_secrets is True
+    assert "console-admin.json" in members
     assert {
         ".env",
         "muse-cli/cookies.txt",
@@ -365,6 +367,7 @@ def test_backup_complete_redacted_and_restore_round_trip(
     redacted_members = _zip_members(manager.resolve_backup_path(redacted.backup_id))
     assert json.loads(redacted_members["manifest.json"])["include_secrets"] is False
     assert redacted.include_secrets is False
+    assert "console-admin.json" not in redacted_members
     assert not any(
         name in redacted_members
         for name in (".env", "muse-cli/cookies.txt", "muse-cli/profiles.key")
@@ -384,6 +387,7 @@ def test_backup_complete_redacted_and_restore_round_trip(
     assert {item.backup_id: item for item in manager.list_backups()}[legacy_path.name].include_secrets
 
     _write_sqlite(settings.db_path, ["mutated"])
+    (data / "console-admin.json").write_text("changed", encoding="utf-8")
     (data / "muse_connect.db-wal").write_bytes(b"wal")
     (data / "muse_connect.db-shm").write_bytes(b"shm")
     (tmp_path / ".env").write_text("ADMIN_TOKEN=changed\n", encoding="utf-8")
@@ -400,6 +404,7 @@ def test_backup_complete_redacted_and_restore_round_trip(
     assert (tmp_path / ".env").read_text(encoding="utf-8") == "ADMIN_TOKEN=fixture\n"
     assert (settings.muse_config_dir / "cookies.txt").read_text(encoding="utf-8") == "cookie"
     assert (data / "acp_threads.json").read_text(encoding="utf-8") == '{"local": {}}'
+    assert (data / "console-admin.json").read_text(encoding="utf-8") == "admin-fixture"
     assert (data / "compat_files" / "file-0123456789abcdef01234567.txt").read_text() == "blob"
     assert result["pre_backup_id"] in {item.backup_id for item in manager.list_backups()}
     if os.name == "posix":
@@ -429,7 +434,7 @@ def test_restore_redacted_backup_preserves_live_secrets_and_profile_media(
     backup = manager.create_backup(note="redacted", include_secrets=False)
     members = _zip_members(manager.resolve_backup_path(backup.backup_id))
     assert json.loads(members["manifest.json"])["include_secrets"] is False
-    assert "muse-cli/other.txt" in members
+    assert set(members) == {"manifest.json", "preferences.json"}
     assert not any(name.endswith(("cookies.txt", "profiles.key")) for name in members)
 
     (config / "cookies.txt").write_text("current-cookie", encoding="utf-8")
@@ -442,8 +447,8 @@ def test_restore_redacted_backup_preserves_live_secrets_and_profile_media(
     assert result["ok"] is True
     assert (config / "cookies.txt").read_text(encoding="utf-8") == "current-cookie"
     assert (config / "profiles.key").read_bytes() == b"current-key"
-    assert (config / "other.txt").read_text(encoding="utf-8") == "backup-other"
-    assert _read_sqlite(data / "profiles" / "profile-a" / "muse_connect.db") == ["profile"]
+    assert (config / "other.txt").read_text(encoding="utf-8") == "current-other"
+    assert _read_sqlite(data / "profiles" / "profile-a" / "muse_connect.db") == ["changed"]
     assert media.read_bytes() == b"current-media"
 
 
@@ -524,6 +529,38 @@ def test_backup_restore_rejects_unsafe_or_invalid_archives(
         manager.restore_backup(too_big, create_pre_snapshot=False)
 
 
+async def test_safe_preferences_never_export_runtime_credentials(tmp_path: Path):
+    from muse_connect.store import StateStore
+
+    settings = Settings(_env_file=None, MUSE_CONNECT_DATA_DIR=tmp_path)
+    store = StateStore(settings.db_path)
+    await store.initialize()
+    try:
+        marker = "private-sentinel"
+        values = dict(telegram_account_bots=marker, telegram_bot_token=marker, update_github_token=marker,
+                      telegram_sync_commands=False, telegram_reactions_enabled=marker)
+        await store.set_kv("system:runtime_settings", json.dumps(values))
+        await store.set_kv("console:muse_profiles:v1", marker)
+        for name in ("account-proxy/source.enc", "profiles/child/sub.key", "muse-cli/unknown", "compat_files/data"):
+            path = tmp_path / name
+            path.parent.mkdir(exist_ok=True, parents=True)
+            path.write_text(marker)
+        manager = BackupManager(settings)
+        backup = manager.create_backup(note=marker, include_secrets=False)
+        files = _zip_members(manager.resolve_backup_path(backup.backup_id))
+        assert set(files) == {"manifest.json", "preferences.json"}
+        assert marker.encode() not in b"".join(files.values())
+        assert json.loads(files["preferences.json"]) == {"telegram_sync_commands": False}
+        await store.set_kv("system:runtime_settings", json.dumps({"telegram_bot_token": marker, "telegram_sync_commands": True}))
+        manager.restore_backup(backup.backup_id)
+        assert json.loads(await store.get_kv("system:runtime_settings")) == {
+            "telegram_bot_token": marker, "telegram_sync_commands": False,
+        }
+        assert await store.get_kv("console:muse_profiles:v1") == marker
+    finally:
+        await store.close()
+
+
 def test_backup_restore_admin_routes(tmp_path: Path) -> None:
     settings = Settings.model_construct(
         muse_connect_data_dir=tmp_path / "data", muse_connect_mock=True
@@ -550,7 +587,7 @@ def test_backup_restore_admin_routes(tmp_path: Path) -> None:
         assert restored.status_code == 200, restored.text
         body = restored.json()
         assert body["ok"] is True and body["pre_backup_id"] and body["restart_required"] is True
-        assert _read_sqlite(settings.db_path) == ["before"]
+        assert _read_sqlite(settings.db_path) == ["after"]
 
         missing = client.post("/api/system/backups/missing.zip/restore")
         assert missing.status_code == 404

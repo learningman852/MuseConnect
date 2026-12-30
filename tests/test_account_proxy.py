@@ -6,11 +6,15 @@ import stat
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from muse_connect.account_proxy import (
     AccountProxyError,
     AccountProxyManager,
+    _download_subscription,
+    _public_socket,
     build_singbox_config,
     parse_clash_yaml,
 )
@@ -131,8 +135,11 @@ def test_manager_lifecycle_and_fail_closed(tmp_path):
         assert mgr.proxy_url_for_account("unbound") is None  # global fallback
         # cache + singbox config are 0600
         for name in ("subscription.yaml", "singbox.json"):
-            mode = stat.S_IMODE(os.stat(settings.data_dir / "account-proxy" / name).st_mode)
-            assert mode == 0o600, (name, oct(mode))
+            path = settings.data_dir / "account-proxy" / name
+            assert path.is_file() and path.stat().st_size > 0
+            if os.name == "posix":
+                mode = stat.S_IMODE(path.stat().st_mode)
+                assert mode == 0o600, (name, oct(mode))
         # status view leaks nothing
         blob = json.dumps(mgr.status_view(), ensure_ascii=False)
         assert "11111111" not in blob and "FAKEPUBKEY" not in blob
@@ -208,6 +215,50 @@ def test_config_parse():
         raise AssertionError("dup")
     except ValueError:
         pass
+
+
+async def test_subscription_rejects_non_public_sources():
+    for url in ("http://example.invalid/", "https://user:pass@example.invalid/", "file:///dev/null"):
+        with pytest.raises(AccountProxyError):
+            await _download_subscription(url)
+    for host in ("127.0.0.1", "::1", "169.254.169.254", "192.168.0.1", "::ffff:10.0.0.1", "224.0.0.1"):
+        with pytest.raises(OSError):
+            _public_socket((0, 0, 0, "", (host, 443)))
+
+
+async def test_probe_failure_cleans_up_without_changing_binding(tmp_path):
+    def unavailable(*args, **kwargs):
+        raise FileNotFoundError("private path")
+
+    manager = AccountProxyManager(make_settings(tmp_path), process_runner=unavailable)
+    await manager.refresh_subscription()
+    before = manager.bindings
+    result = await manager.test_node("日本东京 01")
+    assert not result["ok"] and "private" not in result["detail"]
+    assert not (manager._dir / "singbox-test.json").exists()
+    assert manager.bindings == before
+
+
+async def test_pool_limits_failover_and_preserves_ports(tmp_path, monkeypatch):
+    manager = AccountProxyManager(make_settings(tmp_path), process_runner=lambda *args, **kwargs: FakeProc())
+    monkeypatch.setattr("muse_connect.account_proxy.time.sleep", lambda seconds: None)
+    await manager.initialize()
+    before = manager.proxy_url_for_account("acct1")
+    manager.bind_nodes({"aaa": "日本东京 01"})
+    assert manager.proxy_url_for_account("acct1") == before
+    manager.set_pool("default", mode="auto", pool=["日本东京 01"])
+    assert manager.failover("default") is None
+    manager.set_pool("default", mode="auto", pool=[])
+    assert manager.failover("default") == "美国洛杉矶 01"
+    assert manager.bindings["default"] == "美国洛杉矶 01"
+    manager.set_pool("default", node="日本东京 01", manual=True)
+    assert manager.failover("default") is None
+    with pytest.raises(AccountProxyError):
+        manager.set_pool("default", mode="auto", sticky="false")
+    manager.set_pool("default", mode="global")
+    assert manager.proxy_url_for_account("default") is None
+    assert "default" not in AccountProxyManager(manager._settings).bindings
+    manager.close()
 
 
 def test_manual_bind_lock_and_rollback(tmp_path):

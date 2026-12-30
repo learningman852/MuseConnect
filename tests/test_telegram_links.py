@@ -12,6 +12,7 @@ from muse_connect.muse.gateway import MuseGateway
 from tests.test_muse import chat_event
 from tests.test_muse import settings as settings
 from tests.test_muse import wire as wire
+from tests.test_router import wait_for_sent
 from tests.test_telegram_native import _message, _visible
 from tests.test_telegram_native import bot as bot
 
@@ -100,6 +101,7 @@ async def telegram(bot, wire, monkeypatch):
         await context.watcher.poll_once()
         yield adapter, api, context
     finally:
+        await context.router.stop_outbox_worker()
         await adapter.stop()
         await context.muse.close()
         await context.store.close()
@@ -181,6 +183,7 @@ async def test_late_link_is_private_while_proactive_push_keeps_its_audience(tele
         ]
     )
     await context.watcher.poll_once()
+    await wait_for_sent(context.store, 4)
     sent = api.payloads("sendMessage")[1:]
     assert all("parse_mode" not in item for item in sent)
     assert [(item["chat_id"], item["text"]) for item in sent] == [

@@ -89,7 +89,7 @@ if TYPE_CHECKING:
     from muse_connect.media.stt import STTClient
     from muse_connect.media.tts import TTSClient
 
-_PRIVATE_ADMIN_COMMANDS = {"/main", "/chats", "/thread", "/open", "/use"}
+_PRIVATE_ADMIN_COMMANDS = {"/main", "/chats", "/thread", "/open", "/use", "/accounts", "/quota", "/best", "/ask", "/menu"}
 _ADMIN_COMMANDS = _PRIVATE_ADMIN_COMMANDS | {
     "/status",
     "/approve",
@@ -99,7 +99,7 @@ _ADMIN_COMMANDS = _PRIVATE_ADMIN_COMMANDS | {
     "/yolo",
     "/recall",
     "/kick",
-    "/quota", "/best", "/pushmode",
+    "/pushmode",
     "/note", "/conclude", "/context", "/role", "/search",
     "/export", "/backup", "/confirm", "/undo",
 }
@@ -784,6 +784,8 @@ class MessageRouter:
                         lines.append(f"/kick <{member_hint}|@成员> 移出群成员")
                     if telegram:
                         lines.append("/sync 同步 Telegram 命令菜单")
+                        if message.scope == ChatScope.PRIVATE:
+                            lines.append("管理 Bot 专用：/menu 管理中心 · /accounts 账号 · /quota 额度 · /best 推荐 · /ask 问题")
                     if message.scope == ChatScope.PRIVATE:
                         switch = "/use <会话ID>" if telegram else "/thread 或 /open <序号|ID>"
                         lines.append(f"/main 主对话 · /chats 会话列表 · {switch} 切换会话")
@@ -1992,6 +1994,7 @@ class MessageRouter:
                 reply_to=message.message_id or None,
                 progress_id=progress_id,
                 buttons=buttons,
+                account_id=message.account_id,
             )
         except Exception as exc:
             proxy_error = exc if isinstance(exc, ProxyRequiredError) else exc.__cause__
@@ -2013,6 +2016,7 @@ class MessageRouter:
         reply_to: str | None = None,
         progress_id: str | None = None,
         buttons: list[list[dict[str, str]]] | None = None,
+        account_id: str | None = None,
     ) -> None:
         chunks = _outbound_chunks(text, adapter.channel_type)
         if progress_id:
@@ -2045,7 +2049,7 @@ class MessageRouter:
                     attachments=(attachments or []) if index == 0 else [],
                     buttons=(buttons or []) if index == len(chunks) - 1 else [],
                     reply_to_message_id=reply_to,
-                    account_id=self.account_id,
+                    account_id=account_id or self.account_id,
                 )
             )
 
@@ -2380,6 +2384,7 @@ class MessageRouter:
             for chat_id in sorted(admins):
                 if not self.owns_channel(channel):
                     break
+                token = channel_account_context.set(self.account_id)
                 try:
                     await deliver(adapter, chat_id)
                 except Exception as exc:
@@ -2390,6 +2395,8 @@ class MessageRouter:
                         channel=channel.value,
                         metadata={"code": "DELIVERY_FAILED", **failure_fields(exc)},
                     )
+                finally:
+                    channel_account_context.reset(token)
 
     def _connected_adapter(self, channel: ChannelType) -> ChannelAdapter | None:
         if adapter := self.channels.get(channel):
@@ -2407,11 +2414,16 @@ class MessageRouter:
         attachments: list[Attachment] | None = None,
         *,
         thread_id: str | None = None,
+        account_id: str | None = None,
     ) -> None:
         adapter = self._connected_adapter(channel)
         if adapter is None:
             raise ValueError(f"{channel} 频道未启用或未连接。")
-        await self._deliver(adapter, chat_id, text, attachments, scope=scope, thread_id=thread_id)
+        if channel == ChannelType.TELEGRAM and account_id and account_id != "default":
+            if account_id not in getattr(adapter, "account_ids", ()):
+                raise ValueError("指定的 Telegram Bot 已不再绑定。")
+        await self._deliver(adapter, chat_id, text, attachments, scope=scope, thread_id=thread_id,
+                            account_id=account_id)
 
     async def _deliver_push(
         self,
@@ -2424,7 +2436,6 @@ class MessageRouter:
         manual: bool = False,
         dedup_seed: str = "",
     ) -> dict[str, Any]:
-        self.start_outbox_worker()
         async def deliver(target: dict[str, Any]) -> PushDeliveryItem:
             error = None
             # Initialise before try: the except branch enqueues delivery_text,
@@ -2863,6 +2874,14 @@ class MessageRouter:
             except RuntimeError:
                 pass
 
+    async def stop_outbox_worker(self) -> None:
+        task, self._outbox_task = self._outbox_task, None
+        if task is not None:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+        self._outbox_wake = None
+
     def wake_outbox_worker(self) -> None:
         self.start_outbox_worker()
         if self._outbox_wake is not None:
@@ -2872,6 +2891,7 @@ class MessageRouter:
         if self._outbox_wake is None:
             self._outbox_wake = asyncio.Event()
         while True:
+            self._outbox_wake.clear()
             try:
                 if monotonic() - self._outbox_pruned_at >= 3600:
                     self._outbox_pruned_at = monotonic()
@@ -2892,7 +2912,6 @@ class MessageRouter:
                 raise
             except Exception:
                 _LOG.exception("outbox loop error account=%s", self.account_id)
-            self._outbox_wake.clear()
             with suppress(TimeoutError):
                 async with asyncio.timeout(5.0):
                     await self._outbox_wake.wait()

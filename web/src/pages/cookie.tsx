@@ -10,6 +10,7 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/motion/tabs";
 import { accountName, quotaStale, remaining, type Accounts } from "@/components/console/accounts";
 import { BrowserLogin } from "@/components/console/browser-login";
 import { RoutingPanel } from "@/components/console/account-routing";
+import { useConnections } from "@/components/console/account-connections";
 import { Badge, Busy, PageHeading, Trouble, type Notify } from "@/components/console/primitives";
 import { useResource } from "@/hooks/use-resource";
 import { errorText, PRIMARY_ACCOUNT, type AccountResponse, type ConsoleApi } from "@/lib/api";
@@ -197,7 +198,12 @@ export function CookiePage({ api, notify, accounts, mock, onUpdated, onRemoved, 
 }) {
   const [editor, setEditor] = useState<Editor>();
   const [verifying, setVerifying] = useState("");
-  const [refreshAll, setRefreshAll] = useState(false);
+  const [selection, setSelection] = useState<string[]>([]);
+  const [filter, setFilter] = useState("*");
+  const [moving, setMoving] = useState<string[]>();
+  const [groupName, setGroupName] = useState("");
+  const [batch, setBatch] = useState("");
+  const [report, setReport] = useState("");
   const [historyId, setHistoryId] = useState("");
   const [toggling, setToggling] = useState("");
   const routes = useResource(api.getRouting);
@@ -207,9 +213,36 @@ export function CookiePage({ api, notify, accounts, mock, onUpdated, onRemoved, 
     if (account) setEditor({ action: "login", account });
     onLoginOpened();
   }, [loginId, accounts.data, onLoginOpened]);
-  const rows = [...(accounts.data ?? [])].sort((a, b) =>
+  const allRows = [...(accounts.data ?? [])].sort((a, b) =>
     Number(b.id === api.accountId) - Number(a.id === api.accountId));
-  const busy = !!accounts.switching || !!verifying || refreshAll || !!toggling;
+  const groups = [...new Set(allRows.map((row) => row.group).filter(Boolean))];
+  const rows = allRows.filter((row) => filter === "*" || `group:${row.group}` === filter);
+  const selected = rows.filter((row) => selection.includes(row.id));
+  const busy = !!accounts.switching || !!verifying || !!batch || !!toggling;
+  const connections = useConnections(api, allRows, notify, onUpdated);
+
+  function editGroup(targets: MuseAccount[]) {
+    setMoving(targets.map((row) => row.id));
+    setGroupName(targets.length === 1 ? targets[0].group : "");
+  }
+
+  async function saveGroup(event: FormEvent) {
+    event.preventDefault();
+    if (!moving || busy) return;
+    setBatch("group");
+    try {
+      await api.moveAccounts(moving, groupName.trim());
+      await accounts.refresh();
+      setFilter("*");
+      setSelection([]);
+      setMoving(undefined);
+      notify({ title: `已更新 ${moving.length} 个账号的分组`, status: "success" });
+    } catch (failure) {
+      notify({ title: errorText(failure), status: "error" });
+    } finally {
+      setBatch("");
+    }
+  }
 
   async function save(label: string, cookie: string) {
     if (!editor) return;
@@ -230,7 +263,11 @@ export function CookiePage({ api, notify, accounts, mock, onUpdated, onRemoved, 
 
   function saved(result: AccountResponse, action: Action) {
     accounts.update(() => result.accounts);
-    if (action === "remove") onRemoved(result.id);
+    if (action === "remove") {
+      setSelection([]);
+      if (!result.accounts.some((item) => `group:${item.group}` === filter)) setFilter("*");
+      onRemoved(result.id);
+    }
     if (action === "login" && result.id === api.accountId) onUpdated();
     if (action === "login" || action === "add") void accounts.quota(result.id, true);
     const messages = { add: "已添加账号", login: editor?.account?.cookie_present ? "已更新登录" : "已绑定账号", rename: "备注已保存", remove: "账号已移除" };
@@ -267,22 +304,29 @@ export function CookiePage({ api, notify, accounts, mock, onUpdated, onRemoved, 
     }
   }
 
-  async function refresh() {
-    setRefreshAll(true);
+  async function runBatch(action: "verify" | "quota") {
+    const targets = (selected.length ? selected : rows).filter((row) => row.cookie_present && (action === "verify" || !row.expired));
+    if (!targets.length) return notify({ title: "所选账号需要先登录 Muse", status: "error" });
+    setBatch(action);
+    setReport("");
     try {
-      for (const item of rows) if (item.cookie_present && !item.expired) await accounts.quota(item.id);
+      const { results } = await api.batchAccounts(targets.map((row) => row.id), action);
+      const failures = results.filter((item) => item.error);
+      const skipped = (selected.length || rows.length) - targets.length;
+      setReport([`${action === "quota" ? "刷新额度" : "验证登录"}：成功 ${results.length - failures.length}，失败 ${failures.length}，跳过 ${skipped}`,
+        ...failures.map((item) => `${accountName(targets.find((row) => row.id === item.id)!)}：${item.error}`)].join(" · "));
+      await accounts.refresh();
+      onUpdated();
+    } catch (failure) {
+      setReport(errorText(failure));
     } finally {
-      setRefreshAll(false);
+      setBatch("");
     }
   }
 
   return <div className="page cookie-page">
     <PageHeading title="账号管理">
       {mock && <Badge>模拟数据</Badge>}
-      {rows.length > 1 && <Button variant="outline" size="sm" className="action-button"
-        disabled={busy || accounts.refreshing.size > 0 || !rows.some((row) => row.cookie_present && !row.expired)} onClick={() => void refresh()}>
-        <RefreshCw size={15} className={refreshAll ? "motion-safe:animate-spin" : ""} />刷新全部额度
-      </Button>}
       <Button size="sm" className="action-button" onClick={() => setEditor({ action: "add" })} disabled={busy}>
         <Plus size={16} />添加账号
       </Button>
@@ -291,6 +335,26 @@ export function CookiePage({ api, notify, accounts, mock, onUpdated, onRemoved, 
     {!accounts.data && accounts.loading && <Busy>正在读取账号</Busy>}
     <div className="profile-list">
       <RoutingPanel api={api} accounts={accounts} routes={routes} notify={notify} />
+      {connections.toolbar}
+      {allRows.length > 1 && <div className="batch-controls">
+        <select aria-label="筛选账号分组" value={filter} disabled={busy} onChange={(event) => {
+          setFilter(event.target.value); setSelection([]); setReport("");
+        }}>
+          <option value="*">全部分组 · {allRows.length}</option>
+          {groups.map((name) => <option key={name} value={`group:${name}`}>{name}</option>)}
+          <option value="group:">未分组</option>
+        </select>
+        <label><input type="checkbox" disabled={busy || !rows.length} checked={!!rows.length && selected.length === rows.length}
+          onChange={(event) => setSelection(event.target.checked ? rows.map((row) => row.id) : [])} />全选 · 已选 {selected.length}</label>
+        <Button variant="outline" size="sm" disabled={busy || !selected.length} onClick={() => editGroup(selected)}>移至分组</Button>
+        <Button variant="outline" size="sm" disabled={busy || !rows.length} onClick={() => void runBatch("verify")}>
+          {batch === "verify" ? "验证中…" : selected.length ? "验证登录" : filter === "*" ? "验证全部登录" : "验证本组登录"}</Button>
+        <Button variant="outline" size="sm" disabled={busy || !rows.length || !!accounts.refreshing.size} onClick={() => void runBatch("quota")}>
+          {batch === "quota" ? "刷新中…" : selected.length ? "刷新额度" : filter === "*" ? "刷新全部额度" : "刷新本组额度"}</Button>
+        {connections.batchButton(selected, busy)}
+      </div>}
+      {report && <div className="batch-report" role="status">{report}</div>}
+      {allRows.length > 0 && !rows.length && <Button variant="outline" onClick={() => setFilter("*")}>本组暂无账号，查看全部</Button>}
       {rows.map((item) => {
         const active = api.accountId === item.id;
         const primary = item.id === PRIMARY_ACCOUNT;
@@ -303,9 +367,13 @@ export function CookiePage({ api, notify, accounts, mock, onUpdated, onRemoved, 
         return <section key={item.id} className="panel profile-row" data-active={active} aria-label={name}>
           <div className="profile-main">
             <div className="profile-identity">
+              {allRows.length > 1 && <input className="profile-check" type="checkbox" aria-label={`选择 ${name}`} disabled={busy}
+                checked={selection.includes(item.id)} onChange={(event) => setSelection(event.target.checked
+                  ? [...selection, item.id] : selection.filter((id) => id !== item.id))} />}
               <span className="icon-tile">{item.is_service ? <ShieldCheck size={20} /> : <UserRound size={20} />}</span>
               <div><div className="profile-title"><h2>{name}</h2>
                 {active && <Badge tone="success">当前</Badge>}
+                {item.group && <Badge>{item.group}</Badge>}
                 {item.is_service && <Badge>服务账号</Badge>}
                 {item.quota?.plan && !mock && <span className="profile-plan">{item.quota.plan}</span>}
               </div>
@@ -343,6 +411,7 @@ export function CookiePage({ api, notify, accounts, mock, onUpdated, onRemoved, 
                 <DropdownMenu.Portal>
                   <DropdownMenu.Content className="menu-surface account-menu profile-actions-menu" sideOffset={6} align="end" collisionPadding={10}>
                     <DropdownMenu.Item onSelect={() => setEditor({ action: "rename", account: item })}><Pencil size={15} />修改备注</DropdownMenu.Item>
+                    <DropdownMenu.Item onSelect={() => editGroup([item])}><UserRound size={15} />设置分组</DropdownMenu.Item>
                     {item.cookie_present && <DropdownMenu.Item onSelect={() => void verify(item.id)}><ShieldCheck size={15} />重新验证</DropdownMenu.Item>}
                     {item.cookie_present && <DropdownMenu.Item disabled={loading} onSelect={() => setEditor({ action: "login", account: item })}><KeyRound size={15} />更新登录</DropdownMenu.Item>}
                     {!primary && !active && <>
@@ -356,6 +425,7 @@ export function CookiePage({ api, notify, accounts, mock, onUpdated, onRemoved, 
               </DropdownMenu.Root>
             </div>
           </div>
+          {connections.row(item.id)}
           {(item.cookie_present || item.yolo_mode) && <footer>
             <Button variant="ghost" size="sm" className="yolo-switch" aria-pressed={item.yolo_mode}
               title={item.yolo_mode ? "关闭自动审批" : "自动批准此账号的全部请求"}
@@ -377,6 +447,20 @@ export function CookiePage({ api, notify, accounts, mock, onUpdated, onRemoved, 
         </section>;
       })}
     </div>
+    {connections.dialog}
+    {moving && <Dialog.Root open onOpenChange={(open) => { if (!open && !busy) setMoving(undefined); }}>
+      <Dialog.Portal><Dialog.Overlay className="proxy-dialog-overlay" />
+        <Dialog.Content className="panel proxy-dialog account-dialog"><form className="account-form" onSubmit={saveGroup}>
+          <Dialog.Title>设置分组 · {moving.length} 个账号</Dialog.Title>
+          <Dialog.Description>选择已有分组或输入新名称，留空则移出分组。分组不会改变 Bot 或路由。</Dialog.Description>
+          <label className="profile-label">分组名称<input autoFocus list="account-groups" maxLength={24} value={groupName} disabled={busy}
+            placeholder="例如：主力、备用、测试" onChange={(event) => setGroupName(event.target.value)} /></label>
+          <datalist id="account-groups">{groups.map((name) => <option key={name} value={name} />)}</datalist>
+          <div className="proxy-dialog-actions"><Dialog.Close asChild><Button type="button" variant="outline" disabled={busy}>取消</Button></Dialog.Close>
+            <Button type="submit" disabled={busy}>{groupName.trim() ? "保存分组" : "移出分组"}</Button></div>
+        </form></Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>}
     {editor && <AccountDialog editor={editor} close={() => setEditor(undefined)} save={save} api={api}
       onBound={(result) => saved(result, editor.action)} />}
   </div>;

@@ -1,14 +1,13 @@
 import type {
   AboutInfo, AcpCleanupResponse, AcpStatusResponse, ActivityEvent, ActivityPage, ApprovalRequest, BackupInfo, BackupRestoreResult, ChatSendResponse, CompatCleanupResponse, CompatStatus,
-  AccountRouting, CredentialSubmitRequest, CredentialSubmitResult, GatewayStatus, GroupChat, GroupDeliveryRecord, GroupMember, GroupMessage, GroupOutputBinding, GroupOutputCandidate,
+  AccountConnections, AccountPool, AccountRouting, CredentialSubmitRequest, CredentialSubmitResult, GatewayStatus, GroupChat, GroupDeliveryRecord, GroupMember, GroupMessage, GroupOutputBinding, GroupOutputCandidate, TelegramBinding,
   Health, ImChannel, InfoOverview, InboundTriggerMode, LoginOptions, LoginProgress, LoginScreenGrant, MemberAccentColor,
   MuseAccount, MuseActivityInfo, RoutingChange, MuseConnectorInfo, MuseFileInfo, MuseGoalInfo, MuseMailInfo, MuseMessage,
   MuseSearchHit, MuseSession, MuseTaskInfo, OrchestrationMode, OutputSyncMode, ProactivePushConfig, ProxyConfigView, ProxyTestResponse, ProxyUpdateRequest,
   PushConfigResponse, PushPollNowResponse, PushSendRequest, PushSendResponse, ReplyStrategy, SessionId, SettingsUpdateResponse,
-  SettingsView, Status, TelegramSyncCommandsResponse, TTSTestResponse, UpdateChannel, UpdateCheckResult, UpdateJobStatus,
+  SettingsView, Status, TelegramControl, TelegramSyncCommandsResponse, TTSTestResponse, UpdateChannel, UpdateCheckResult, UpdateJobStatus,
 } from "./contracts";
 
-export const TOKEN_KEY = "muse_connect_admin_token";
 export const ACCOUNT_KEY = "muse_connect_profile";
 export const LOG_LIMIT = 1000;
 export const PRIMARY_ACCOUNT = "default";
@@ -27,10 +26,10 @@ export function errorText(error: unknown, fallback = "请求失败，请重试�
   return error instanceof ApiError ? error.message : fallback;
 }
 
-async function request<T>(url: string, token: string, options: RequestInit = {}): Promise<T> {
+async function request<T>(url: string, options: RequestInit = {}): Promise<T> {
   const headers = new Headers(options.headers);
   headers.set("Accept", "application/json");
-  if (token) headers.set("Authorization", `Bearer ${token}`);
+  if (options.method && options.method !== "GET") headers.set("X-Muse-Console", "1");
   let response: Response;
   try {
     response = await fetch(url, { ...options, headers, cache: "no-store" });
@@ -96,6 +95,7 @@ export type GroupMemberRequest = {
 };
 
 export type GroupOutputRequest = {
+  account_id?: string | null;
   channel: ImChannel;
   scope: "group" | "private";
   chat_id: string;
@@ -110,25 +110,23 @@ export type GroupOutputRequest = {
   inbound_prefix?: string;
 };
 
-export const health = (signal?: AbortSignal) => request<Health>("/healthz", "", { signal });
-export const verify = (token: string, signal?: AbortSignal) =>
-  request<{ ok: boolean; auth_required: boolean }>("/api/auth/verify", "", json("POST", { token }, signal));
-
-function withToken(url: URL, token: string) {
-  if (token) url.searchParams.set("token", token);
-  return url.pathname + url.search;
-}
+export type ConsoleSession = { authenticated: boolean; mode: "login" | "setup" | "unconfigured" };
+export const health = (signal?: AbortSignal) => request<Health>("/healthz", { signal });
+export const session = (signal?: AbortSignal) => request<ConsoleSession>("/api/auth/session", { signal });
+export const login = (username: string, password: string, setup: boolean) =>
+  request<{ ok: boolean }>("/api/auth/login", json("POST", { username, password, setup }));
+export const logout = () => request<{ ok: boolean }>("/api/auth/logout", json("POST", {}));
 
 export function backupDownloadPath(backupId: string, ticket?: string) {
   const path = `/api/system/backups/${encodeURIComponent(backupId)}/download`;
   return ticket ? `${path}?ticket=${encodeURIComponent(ticket)}` : path;
 }
 
-export function createApi(token: string, accountId = PRIMARY_ACCOUNT) {
+export function createApi(accountId = PRIMARY_ACCOUNT) {
   function scoped<T>(path: string, options: RequestInit) {
     const headers = new Headers(options.headers);
     if (accountId !== PRIMARY_ACCOUNT) headers.set("X-Muse-Account", accountId);
-    return request<T>(path, token, { ...options, headers });
+    return request<T>(path, { ...options, headers });
   }
   const get = <T>(path: string, signal?: AbortSignal) => scoped<T>(path, { signal });
   const post = <T>(path: string, body: object) => scoped<T>(path, json("POST", body));
@@ -144,15 +142,15 @@ export function createApi(token: string, accountId = PRIMARY_ACCOUNT) {
   function streamUrl(url: URL) {
     if (accountId !== PRIMARY_ACCOUNT) url.searchParams.set("account", accountId);
     else url.searchParams.delete("account");
-    return withToken(url, token);
+    return url.pathname + url.search;
   }
   function mediaUrl(path: string | null | undefined) {
     if (!path) return undefined;
     try {
       const url = new URL(path, location.origin);
-      // Only forward the administrator token to the local media endpoint.
       if (url.origin !== location.origin || !url.pathname.startsWith("/api/media/")) return undefined;
-      if (url.searchParams.has("account")) return withToken(url, token);
+      url.searchParams.delete("token");
+      if (url.searchParams.has("account")) return url.pathname + url.search;
       return streamUrl(url);
     } catch {
       return undefined;
@@ -163,6 +161,25 @@ export function createApi(token: string, accountId = PRIMARY_ACCOUNT) {
     accountId,
     accounts: async (signal?: AbortSignal) => (await get<{ accounts: MuseAccount[] }>("/api/accounts", signal)).accounts,
     getRouting: (signal: AbortSignal) => get<AccountRouting>("/api/account-routing", signal),
+    connections: (signal: AbortSignal) => get<AccountConnections>("/api/account-connections", signal),
+    moveAccounts: (ids: string[], group: string) => put<{ ok: boolean }>("/api/account-group", { ids, group }),
+    getTelegramControl: (signal: AbortSignal) => get<TelegramControl>("/api/telegram-control", signal),
+    saveTelegramControl: (config: TelegramControl["config"]) => put<TelegramControl>("/api/telegram-control", config),
+    testTelegramControl: () => post<{ ok: boolean }>("/api/telegram-control/test", {}),
+    configureWatchdog: (enabled: boolean, recover: boolean) => put<AccountConnections["watchdog"]>("/api/watchdog", { enabled, recover }),
+    checkWatchdog: () => post<AccountConnections["watchdog"]>("/api/watchdog/check", {}),
+    batchAccounts: (ids: string[], action: "verify" | "quota") =>
+      post<{ results: { id: string; error: string }[] }>("/api/account-batch", { ids, action }),
+    bindNodes: (bindings: Record<string, string>) => post<{ ok: boolean }>("/api/proxy/bindings", { bindings }),
+    bindBot: (id: string, token: string) =>
+      put<TelegramBinding>(`/api/accounts/${encodeURIComponent(id)}/telegram-bot`, { bot_token: token }),
+    setNode: (id: string, node: string | null, policy?: { pool: string[]; sticky: boolean }) =>
+      put<AccountPool>(`/api/proxy/pool/${encodeURIComponent(id)}`, node ? { node, manual: true } : { mode: "auto", ...policy }),
+    useGlobalNetwork: (id: string) => put<AccountPool>(`/api/proxy/pool/${encodeURIComponent(id)}`, { mode: "global" }),
+    setSubscription: (url: string | null) => put<{ load_error: string }>("/api/proxy/subscription", url === null ? { reset: true } : { url }),
+    testNode: (node: string) => post<{ ok: boolean; detail: string; latency_ms: number | null }>("/api/proxy/pool/test", { node }),
+    refreshNodes: () => post<{ load_error: string }>("/api/proxy/accounts/refresh", {}),
+    checkNodes: () => post<{ ok: boolean }>("/api/proxy/accounts/test", {}),
     updateRouting: (body: RoutingChange) => put<AccountRouting>("/api/account-routing", body),
     loginOptions: (signal: AbortSignal) => get<LoginOptions>("/api/browser-login", signal),
     startBrowserLogin: (target: string | null) =>
@@ -231,7 +248,6 @@ export function createApi(token: string, accountId = PRIMARY_ACCOUNT) {
       const path = backupDownloadPath(backupId, ticket || undefined);
       const response = await fetch(path, {
         cache: "no-store",
-        headers: !ticket && token ? { Authorization: `Bearer ${token}` } : undefined,
       });
       if (!response.ok) throw new ApiError(response.status, `下载失败（HTTP ${response.status}）。`);
       const blobUrl = URL.createObjectURL(await response.blob());
@@ -324,7 +340,7 @@ export function createApi(token: string, accountId = PRIMARY_ACCOUNT) {
       streamUrl(new URL(`/api/groups/${encodeURIComponent(groupId)}/events`, location.origin)),
     getAcpStatus: (signal?: AbortSignal) => get<AcpStatusResponse>("/api/acp/status", signal),
     deleteAcpSession: (sessionId: string) => request<{ ok: boolean; session_id: string }>(
-      `/api/acp/sessions/${encodeURIComponent(sessionId)}`, token, { method: "DELETE" }),
+      `/api/acp/sessions/${encodeURIComponent(sessionId)}`, { method: "DELETE" }),
     cleanupAcpThreads: (all?: boolean) => post<AcpCleanupResponse>("/api/acp/cleanup", { all: Boolean(all) }),
     compatStatus: (signal?: AbortSignal, paging?: { page?: number; pageSize?: number }) => {
       const query = new URLSearchParams();
@@ -337,11 +353,11 @@ export function createApi(token: string, accountId = PRIMARY_ACCOUNT) {
       `/api/compat/sessions/${encodeURIComponent(key)}`, { method: "DELETE" }),
     cleanupCompat: (all: boolean) => post<CompatCleanupResponse>("/api/compat/cleanup", { all }),
     syncTelegramCommands: () => request<TelegramSyncCommandsResponse>(
-      "/api/channels/telegram/sync-commands", token, { method: "POST" }),
+      "/api/channels/telegram/sync-commands", { method: "POST" }),
     getPushConfig: (signal?: AbortSignal) => get<PushConfigResponse>("/api/push/config", signal),
     updatePushConfig: (patch: Partial<ProactivePushConfig>) => put<PushConfigResponse>("/api/push/config", patch),
     sendPushMessage: (body: PushSendRequest) => post<PushSendResponse>("/api/push/send", body),
-    pollPushNow: () => request<PushPollNowResponse>("/api/push/poll-now", token, { method: "POST" }),
+    pollPushNow: () => request<PushPollNowResponse>("/api/push/poll-now", { method: "POST" }),
     updateCookie: (cookie: string, expected_vm: string) =>
       post<{ ok: boolean; gateway: GatewayStatus }>("/api/cookie", { cookie, expected_vm }),
     proxy: (signal?: AbortSignal) => get<ProxyConfigView>("/api/proxy", signal),
@@ -471,7 +487,6 @@ export function createApi(token: string, accountId = PRIMARY_ACCOUNT) {
       if (!url) throw new ApiError(0, "附件地址无效。");
       const response = await fetch(url, {
         cache: "no-store",
-        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
       });
       if (!response.ok) throw new ApiError(response.status, `下载失败（HTTP ${response.status}）。`);
       const blobUrl = URL.createObjectURL(await response.blob());
