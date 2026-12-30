@@ -77,6 +77,8 @@ docker compose up -d --build
 
 ### 旧部署更新前检查
 
+多账号管理、Telegram 按钮菜单和 NAS 升级的改动见 [2026-12-31（d962d15）更新记录](./CHANGES-LOCAL.md#2026-12-31d962d15更新记录)。
+
 旧环境变量和控制台保存的更新仓库不会被静默改写。检查「关于」实际来源；需要在线安装时将「系统设置」的更新仓库改为 `learningman852/MuseConnect`。清理旧 `.env` 的 `MUSE_CONNECT_IMAGE` 上游覆盖，核对 Watchtower 或自定义 Webhook 实际拉取的镜像；应用无法控制外部脚本。Git 自更新只取本仓库指定发布标签，遇到未提交文件、分叉或游离 HEAD 会停止。
 
 ### 控制台账号与恢复
