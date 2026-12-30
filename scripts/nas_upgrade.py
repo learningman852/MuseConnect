@@ -88,8 +88,11 @@ def discover(root, image):
     require(all(env.get(key) == value for key, value in live.items()
                 if key.startswith(('TELEGRAM_', 'AIRPORT_', 'ACCOUNT_PROXY_', 'SINGBOX_', 'MUSE_COOKIE', 'ADMIN_TOKEN'))
                 and value), "实际账号、Bot 或代理配置与 Compose 不一致。")
-    require(not any(key in service for key in ('command', 'entrypoint', 'network_mode', 'volumes_from', 'secrets', 'configs', 'user', 'deploy')),
+    require(not any(service.get(key) for key in ('command', 'entrypoint', 'network_mode', 'volumes_from', 'secrets', 'configs', 'user', 'deploy')),
             "自定义命令、网络或额外挂载需要人工核对。")
+    for key in ('command', 'entrypoint', 'network_mode', 'volumes_from', 'secrets', 'configs', 'user', 'deploy'):
+        if not service.get(key):
+            service.pop(key, None)
     mounts = {mount['Destination']: mount for mount in info['Mounts']}
     volumes = {volume['target']: volume for volume in service.get('volumes', [])}
     require(TARGET in mounts and mounts.keys() == volumes.keys(), "实际挂载与 Compose 不符。")

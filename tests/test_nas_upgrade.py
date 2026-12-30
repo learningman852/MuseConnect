@@ -39,7 +39,7 @@ def deployment(tmp_path, monkeypatch):
             'Config': {'Env': []}, 'NetworkSettings': {'Networks': {'old_default': {}}},
             'Mounts': [dict(Source=str(path), Destination=target, Type='bind', RW=path == data)
                        for path, target in mounts]}
-    service = {'environment': {'ADMIN_PASSWORD': 'private-sentinel'}, 'networks': {'default': {}},
+    service = {'command': None, 'entrypoint': None, 'environment': {'ADMIN_PASSWORD': 'private-sentinel'}, 'networks': {'default': {}},
                'volumes': [dict(source=str(path), target=target, type='bind', read_only=path != data)
                            for path, target in mounts]}
     config = {'services': {nas.SERVICE: service}, 'networks': {'default': {'name': 'old_default'}}}
@@ -83,11 +83,11 @@ def deployment(tmp_path, monkeypatch):
     docker.fail = False
     monkeypatch.setattr(nas, 'docker', docker)
     monkeypatch.setattr(nas.os, 'chown', Mock(), raising=False)
-    return root, data, info, calls, docker
+    return root, data, info, calls, docker, service
 
 
 def test_dry_run_no_mutation_and_reject_wrong_mount(deployment, capsys):
-    root, data, info, calls, _ = deployment
+    root, data, info, calls, _, _ = deployment
     nas.main(['--root', str(root), '--dry-run', '--image', 'local'])
     assert 'private-sentinel' not in capsys.readouterr().out
     assert not list(root.parent.glob('muse-stage-*'))
@@ -101,7 +101,7 @@ def test_dry_run_no_mutation_and_reject_wrong_mount(deployment, capsys):
 
 
 def test_config_drift_blocks_stop(deployment):
-    root, data, _, calls, docker = deployment
+    root, data, _, calls, docker, _ = deployment
     docker.fail = 'config'
     with pytest.raises(SystemExit) as failure:
         nas.main(['--root', str(root), '--dry-run', '--image', 'local'])
@@ -121,7 +121,7 @@ def test_offline_cli(deployment):
 
 @pytest.mark.parametrize('failure', [False, 'ready', 'key', 'down'])
 def test_switch_migrates_copy_and_rolls_back(deployment, failure):
-    root, data, _, calls, docker = deployment
+    root, data, _, calls, docker, _ = deployment
     old, original, files, config = nas.discover(root, 'local')
     if failure == 'key':
         (data / nas.KEY).write_bytes(Fernet.generate_key())
@@ -149,3 +149,12 @@ def test_switch_migrates_copy_and_rolls_back(deployment, failure):
     service = json.loads((stage / 'compose.json').read_text(encoding='utf-8'))['services'][nas.SERVICE]
     assert {item['target'] for item in service['volumes']} == {nas.TARGET, '/usr/local/bin/sing-box'}
     assert service['environment']['MUSE_RECOVERY_OWNER'] == 'external'
+
+
+@pytest.mark.parametrize('key,value', [('command', ['sleep', '1']), ('entrypoint', '/bin/sh'),
+                                       ('network_mode', 'host'), ('user', '0'), ('deploy', {'replicas': 2})])
+def test_custom_service_fields_still_block(deployment, key, value):
+    root, service = deployment[0], deployment[5]
+    service[key] = value
+    with pytest.raises(nas.Blocked, match='人工核对'):
+        nas.discover(root, 'local')
