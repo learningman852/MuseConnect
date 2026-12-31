@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from pathlib import Path
 from threading import Event
 from unittest.mock import AsyncMock, Mock
 
@@ -755,11 +756,13 @@ def test_cdp_launch_arguments_and_loopback_debugger_discovery(monkeypatch):
     monkeypatch.setattr(webdriver, "Chrome", chrome)
     monkeypatch.setattr(login_window, "build_opener", lambda _: Opener())
     monkeypatch.setattr(login_window.sys, "platform", "win32")
-    window = LoginWindow("cdp:chrome", None)
+    profile_dir = Path("browser-profile-fixture")
+    window = LoginWindow("cdp:chrome", None, profile_dir=profile_dir)
     window.open()
     arguments = chrome.call_args.kwargs["options"].arguments
     for argument in (
         "--headless=new",
+        f"--user-data-dir={profile_dir}",
         f"--window-size={SCREEN_WIDTH},{SCREEN_HEIGHT}",
         "--force-device-scale-factor=1",
         "--disable-gpu",

@@ -6,9 +6,11 @@ import asyncio
 import ipaddress
 import os
 import secrets
+import shutil
 from dataclasses import dataclass, field
 from importlib.util import find_spec
 from math import ceil
+from pathlib import Path
 from time import monotonic
 from typing import Any
 from uuid import uuid4
@@ -143,6 +145,7 @@ class _Attempt:
     identity: str = ""
     vm_id: str = ""
     credential: str = field(default="", repr=False)
+    profile_dir: Path | None = field(default=None, repr=False)
     wake: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task | None = None
 
@@ -328,7 +331,17 @@ class BrowserLogins:
     async def _open_window(self, attempt: _Attempt, proxy: str | None) -> LoginWindow | None:
         if self.accounts.mock or not attempt.launch_mode:
             return None
+        profile_key = attempt.profile_id
+        if not all(char.isalnum() or char in "._-" for char in profile_key):
+            profile_key = uuid4().hex
+        profile_dir = (
+            Path("/home/seluser/browser-profiles") / profile_key
+            if attempt.transport == "vnc" or attempt.launch_mode == "docker"
+            else self.accounts.service.settings.data_dir / "browser-profiles" / profile_key
+        )
+        attempt.profile_dir = profile_dir
         window = LoginWindow(attempt.launch_mode, proxy)
+        window.profile_dir = profile_dir
         if attempt.driver_url != DEFAULT_DRIVER_URL:
             window.driver_url = attempt.driver_url
         await asyncio.to_thread(window.open)
@@ -453,6 +466,13 @@ class BrowserLogins:
                 key = await self.accounts.save(
                     body, attempt.target, new_id=attempt.profile_id, verified_vm=attempt.vm_id
                 )
+                if attempt.target is None and key != attempt.profile_id and attempt.profile_dir:
+                    target_dir = attempt.profile_dir.parent / key
+                    if target_dir != attempt.profile_dir and attempt.profile_dir.exists():
+                        if target_dir.exists():
+                            raise HTTPException(409, "鐧诲綍 Profile 宸插瓨鍦紝璇锋鏌ユ柊璐﹀彿銆?")
+                        target_dir.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.move(str(attempt.profile_dir), str(target_dir))
             return {"id": key, "accounts": await self.accounts.list()}
         finally:
             attempt.stop()

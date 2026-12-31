@@ -89,10 +89,14 @@ def login_proxy(manager: ProxyManager) -> str | None:
 class LoginWindow:
     """Use the stock browser UI, never a console-hosted password form or an existing profile."""
 
-    def __init__(self, mode: str, proxy: str | None, *, driver_url: str | None = None):
+    def __init__(
+        self, mode: str, proxy: str | None, *, driver_url: str | None = None,
+        profile_dir: str | Path | None = None,
+    ):
         self.mode = mode
         self.proxy = proxy
         self.driver_url = driver_url or DEFAULT_DRIVER_URL
+        self.profile_dir = Path(profile_dir) if profile_dir else None
         self.driver: Any = None
         self.cdp_ws_url = ""
         self.cdp_is_browser_target = False
@@ -119,6 +123,12 @@ class LoginWindow:
         options.page_load_strategy = "none"
         options.add_argument("--no-first-run")
         options.add_argument("--disable-sync")
+        if self.profile_dir:
+            self.profile_dir.mkdir(parents=True, exist_ok=True)
+            if os.name == "posix":
+                with suppress(OSError):
+                    os.chmod(self.profile_dir, 0o700)
+            options.add_argument(f"--user-data-dir={self.profile_dir}")
         options.add_experimental_option(
             "prefs",
             {

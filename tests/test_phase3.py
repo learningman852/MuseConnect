@@ -346,6 +346,8 @@ def test_backup_complete_redacted_and_restore_round_trip(
     )
     (data / "profiles" / "profile-a" / "media").mkdir(parents=True)
     (data / "profiles" / "profile-a" / "media" / "video.mp4").write_bytes(b"x")
+    (data / "browser-profiles" / "account-a" / "Cookies").parent.mkdir(parents=True)
+    (data / "browser-profiles" / "account-a" / "Cookies").write_text("private-cookie", encoding="utf-8")
 
     manager = BackupManager(settings)
     full = manager.create_backup(note="full")
@@ -362,6 +364,7 @@ def test_backup_complete_redacted_and_restore_round_trip(
         "compat_files/file-0123456789abcdef01234567.txt",
     } <= members.keys()
     assert not any("media/" in name for name in members)
+    assert not any(name.startswith("browser-profiles/") for name in members)
 
     redacted = manager.create_backup(note="clean", include_secrets=False)
     redacted_members = _zip_members(manager.resolve_backup_path(redacted.backup_id))

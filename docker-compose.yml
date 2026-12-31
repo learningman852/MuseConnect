@@ -147,6 +147,8 @@ services:
       start_period: 20s
       retries: 5
     networks: [login]
+    volumes:
+      - ./data/browser-profiles:/home/seluser/browser-profiles
     environment:
       SE_START_NO_VNC: "false"
       SE_VNC_NO_PASSWORD: "true"

@@ -486,10 +486,10 @@ function Composer({ draft, update, send, replying, disabled, jumpToLatest }: {
   );
 }
 
-export function ChatPage({ api, live, active, notify, selectedKey, onSelect, onSearch, drafts }: {
+export function ChatPage({ api, live, active, notify, selectedKey, onSelect, onSearch, drafts, accountName }: {
   drafts: AccountDrafts;
   api: ConsoleApi; live: ReturnType<typeof useLiveActivity>; active: boolean; notify: Notify;
-  selectedKey: string; onSelect: (key: string) => void; onSearch: () => void;
+  selectedKey: string; onSelect: (key: string) => void; onSearch: () => void; accountName: string;
 }) {
   const { reconnects, sessionRevision } = live;
   const sessions = useResource(useCallback((signal: AbortSignal) => api.chats(signal), [api, sessionRevision]), active);
@@ -825,6 +825,7 @@ export function ChatPage({ api, live, active, notify, selectedKey, onSelect, onS
             {selected?.archived ? <Archive size={19} /> : <MessageSquare size={19} aria-hidden="true" />}
             <h1 id="conversation-title">{selected ? sessionTitle(selected) : "对话台"}</h1>
           </div>
+          <span className="conversation-account" title="当前 Muse 账号">账号 · {accountName}</span>
           <div className="conversation-actions">
             <Sheet open={drawer && active} onOpenChange={setDrawer}>
               <SheetTrigger asChild>

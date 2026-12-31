@@ -194,7 +194,7 @@ function AccountDialog({ editor, close, save, api, onBound }: {
 export function CookiePage({ api, notify, accounts, mock, onUpdated, onRemoved, openChat, loginId, onLoginOpened }: {
   api: ConsoleApi; notify: Notify; accounts: Accounts; mock: boolean;
   loginId?: string; onLoginOpened: () => void;
-  onUpdated: () => void; onRemoved: (id: string) => void; openChat: () => void;
+  onUpdated: () => void; onRemoved: (id: string) => void; openChat: (id: string) => void;
 }) {
   const [editor, setEditor] = useState<Editor>();
   const [verifying, setVerifying] = useState("");
@@ -392,10 +392,12 @@ export function CookiePage({ api, notify, accounts, mock, onUpdated, onRemoved, 
                 ? <Button size="sm" disabled={busy} onClick={() => setEditor({ action: "login", account: item })}>
                     <KeyRound size={14} />{item.cookie_present ? "重新登录" : "登录 Muse"}
                   </Button>
-                : active ? <Button size="sm" variant="outline" disabled={busy} onClick={openChat}>
+                : active ? <Button size="sm" variant="outline" disabled={busy} onClick={() => openChat(item.id)}>
                     <MessageSquare size={14} />进入对话
                   </Button>
-                : <Button size="sm" variant="outline" disabled={busy} onClick={() => void accounts.switchTo(item)}>
+                : <Button size="sm" variant="outline" disabled={busy} onClick={() => void (async () => {
+                    if (await accounts.switchTo(item)) openChat(item.id);
+                  })()}>
                     {accounts.switching === item.id ? "验证中…" : "切换"}<ChevronRight size={14} />
                   </Button>}
               {item.cookie_present && !item.expired && <Button size="icon" variant="ghost" className="refresh-quota" aria-label={`刷新 ${name} 的额度`} title="刷新额度"

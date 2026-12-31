@@ -53,6 +53,7 @@
 }
 .conversation-header { display: flex; align-items: center; justify-content: space-between; flex: none; gap: 9px; min-height: 57px; border-bottom: 0.5px solid var(--border); padding: 8px clamp(15px, 2.6vw, 30px); }
 .conversation-heading, .conversation-actions { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.conversation-account { flex: none; color: var(--muted-foreground); font-size: 12px; font-weight: 640; white-space: nowrap; }
 .conversation-actions { flex: none; }
 .conversation-heading svg { flex: none; color: var(--primary); }
 .conversation-heading h1 { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 770; font-size: 16px; letter-spacing: -0.02em; }

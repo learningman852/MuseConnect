@@ -62,7 +62,7 @@ _UPGRADE_COMMANDS: dict[DeployMode, str] = {
 }
 _ACTIVE_STATES = {"preflight", "backing_up", "triggering"}
 _BACKUP_SUFFIXES = (".db-wal", ".db-shm", ".db", ".dbtmp", ".tmp")
-_BACKUP_EXCLUDED_DIRS = {"media", "__pycache__", ".cache", "backups"}
+_BACKUP_EXCLUDED_DIRS = {"media", "__pycache__", ".cache", "backups", "browser-profiles"}
 _BACKUP_PATTERN = re.compile(r"^museconnect-backup-\d{8}-\d{6}-v.+?-[0-9a-f]{6}\.zip$")
 _COPY_CHUNK = 1024 * 1024
 _MAX_ARCHIVE_BYTES = 100 * 1024 * 1024

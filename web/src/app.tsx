@@ -81,6 +81,15 @@ function Console({
   const yoloMode = status.data?.yolo_mode;
   const approvals = useResource(api.approvals, page === "approvals" && !!status.data && !yoloMode);
   const accounts = useAccounts(api, notify, selectAccount, confirmLeave, page);
+  const openAccountChat = useCallback((id: string) => {
+    setChatKey(drafts.get(id)?.selected ?? sessionKey(null));
+    setHistorySearch(undefined);
+    if (id === accountId) go("chat");
+    else {
+      selectAccount(id);
+      history.pushState({ consoleIndex: history.state?.consoleIndex ?? 0 }, "", "/chat");
+    }
+  }, [accountId, drafts, go, selectAccount]);
   const [loginId, setLoginId] = useState<string>();
   const manage = useRef<(id?: string) => void>(() => {});
   manage.current = (id) => { if (go("cookie")) setLoginId(id); };
@@ -195,7 +204,7 @@ function Console({
         {page === "api-access" && <ApiAccessPage api={api} notify={notify} go={go} />}
         {page === "cookie" && <CookiePage accounts={accounts} api={api} notify={notify} mock={healthInfo.mock_mode}
           loginId={loginId} onLoginOpened={() => setLoginId(undefined)}
-          openChat={() => go("chat")}
+          openChat={openAccountChat}
           onRemoved={(id) => drafts.delete(id)}
           onUpdated={() => { void refreshStatus(); void refreshApprovals(); }} />}
         {page === "proxy" && <ProxyPage api={api} notify={notify} onUpdated={() => void refreshStatus()} />}
@@ -229,6 +238,7 @@ function Console({
         {(chatVisited || page === "chat") && (
           <div className="chat-route" hidden={page !== "chat"}>
             <ChatPage api={api} live={live} active={page === "chat"} notify={notify} drafts={drafts}
+              accountName={accounts.current ? accountName(accounts.current) : accountId}
               selectedKey={chatKey} onSelect={(key) => {
                 setChatKey(key);
                 setHistorySearch(undefined);

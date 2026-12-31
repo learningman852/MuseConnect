@@ -89,9 +89,11 @@ export function useAccounts(
     try {
       await api.accountAction(account.id, "verify");
       select(account.id);
+      return true;
     } catch (failure) {
       notify({ title: "切换账号失败", description: errorText(failure, "请重新验证登录。"), status: "error" });
       void refresh();
+      return false;
     } finally {
       setSwitching("");
     }
