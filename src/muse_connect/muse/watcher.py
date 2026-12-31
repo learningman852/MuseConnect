@@ -12,7 +12,7 @@ from math import ceil
 from time import monotonic
 from typing import TYPE_CHECKING, Any, Literal
 
-from muse_connect.core.diagnostics import failure_fields
+from muse_connect.core.diagnostics import failure_fields, failure_reason
 from muse_connect.models import (
     ApprovalRequest,
     MuseMessage,
@@ -463,7 +463,8 @@ class MuseWatcher:
             if not push_enabled:
                 self._push_was_disabled = True
                 direct = self._followup_cursors() if self._followup_cursors else {}
-                if None in direct:
+                follow_main = None in direct
+                if follow_main:
                     self.main_last_seq = max(self.main_last_seq or 0, direct[None])
                     await self._poll_main(include_quoted=True, push_enabled=False)
                 if any(session is not None for session in direct):
@@ -481,6 +482,9 @@ class MuseWatcher:
                 if now - self._last_approval_only_poll_at >= 30:
                     self._last_approval_only_poll_at = now
                     await self._poll_approvals()
+                # Idle and approval-only ticks cannot confirm that chat reads recovered.
+                if follow_main:
+                    await self._poll_succeeded()
                 return
             if self._push_was_disabled:
                 self._resume_snapshots = {
@@ -510,20 +514,27 @@ class MuseWatcher:
             self._poll_errors += 1
             if self._poll_errors == 1:
                 retry_sec = ceil(self._poll_delay())
-                _LOG.warning("Muse watcher will retry (%s, retry_sec=%d)", type(exc).__name__, retry_sec)
+                _LOG.warning(
+                    "Muse watcher will retry (%s, reason=%s, retry_sec=%d)",
+                    type(exc).__name__, failure_reason(exc), retry_sec,
+                )
                 await self._network_event(
                     "Muse 消息轮询失败", "WATCH_POLL_FAILED", error=exc,
                     detail=self.last_error, metadata={"retry_sec": retry_sec},
                 )
         else:
-            if self._poll_errors:
-                await self._network_event(
-                    "Muse 消息轮询已恢复", "WATCH_POLL_RECOVERED",
-                    metadata={"failures": self._poll_errors},
-                )
-                self._poll_errors = 0
-            self.last_error = None
-            self._auth_alerted = False
-            self._failures = 0
+            await self._poll_succeeded()
         finally:
             self.last_poll_at = utc_now()
+
+    async def _poll_succeeded(self) -> None:
+        if self._poll_errors:
+            _LOG.info("Muse watcher recovered (failures=%d)", self._poll_errors)
+            await self._network_event(
+                "Muse 消息轮询已恢复", "WATCH_POLL_RECOVERED",
+                metadata={"failures": self._poll_errors},
+            )
+            self._poll_errors = 0
+        self.last_error = None
+        self._auth_alerted = False
+        self._failures = 0

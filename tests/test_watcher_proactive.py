@@ -245,6 +245,34 @@ async def test_deleted_side_chat_leaves_other_chats_and_approvals_running(
     watcher.on_approval.assert_awaited_once_with(approval)
 
 
+async def test_disabled_push_recovers_only_after_a_successful_main_followup(mock_muse, store, monkeypatch):
+    direct = {None: 0}
+    watcher = make_watcher(
+        mock_muse, store, poll_interval=2.5, is_push_enabled=lambda: False,
+        followup_cursors=lambda: direct,
+    )
+    polls = AsyncMock(wraps=mock_muse.poll_session_events, side_effect=TimeoutError("private"))
+    monkeypatch.setattr(mock_muse, "poll_session_events", polls)
+    await watcher.poll_once()
+    assert watcher.last_error and watcher._poll_delay() == 5
+
+    direct.clear()
+    await watcher.poll_once()
+    assert watcher.last_error and watcher._poll_delay() == 5
+    polls.assert_awaited_once()
+
+    direct[None] = 0
+    polls.side_effect = None
+    await watcher.poll_once()
+    assert watcher.last_error is None and watcher._poll_delay() == 2.5
+    assert polls.await_count == 2
+    watcher.on_proactive_message.assert_not_awaited()
+    events = await store.list_activities()
+    assert sorted(event.metadata["code"] for event in events) == [
+        "WATCH_POLL_FAILED", "WATCH_POLL_RECOVERED",
+    ]
+
+
 async def test_disabled_push_polls_only_approvals_and_resumes_without_replay(mock_muse, store, monkeypatch):
     binding = await bind(store, MOCK_SIDE, "100")
     deliver = AsyncMock()

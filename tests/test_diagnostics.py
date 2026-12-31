@@ -7,14 +7,18 @@ import json
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from curl_cffi.requests import WebSocketClosed
+from curl_cffi.requests import exceptions as curl_errors
 from fastapi.testclient import TestClient
 from muse_cli import gateway as sdk
 
-from muse_connect.core.diagnostics import MuseRequestError
+from muse_connect.account_proxy import AccountProxyError
+from muse_connect.core.diagnostics import MuseRequestError, failure_fields
 from muse_connect.main import build_runtime
 from muse_connect.models import ActivityEvent
 from muse_connect.muse.approvals import ApprovalReadError
-from muse_connect.muse.base import MuseAuthError
+from muse_connect.muse.base import MuseAuthError, MuseGatewayError
+from muse_connect.muse.gateway import MuseGateway
 from muse_connect.muse.quota import QuotaError
 from muse_connect.web.diagnostics import support_report
 from tests.async_checks import wait_until
@@ -225,7 +229,51 @@ def test_web_gateway_error_keeps_operation_and_http_status_only(settings, wire):
         assert row["duration_ms"] >= 0
 
 
+@pytest.mark.parametrize(
+    ("open_error", "expected"),
+    [
+        (TimeoutError("private"), {"failure": "timeout"}),
+        (curl_errors.ConnectTimeout("private"), {"failure": "timeout"}),
+        (WebSocketClosed("private"), {"failure": "connection"}),
+        (ConnectionResetError("private"), {"failure": "connection"}),
+        (curl_errors.ProxyError("private"), {"failure": "proxy"}),
+        (sdk.GatewayError(503, "private"), {"status_code": 503}),
+    ],
+)
+async def test_reconnect_distinguishes_initial_502_from_open_failure(
+    settings, wire, monkeypatch, caplog, open_error, expected
+):
+    gateway = MuseGateway(settings)
+    try:
+        await gateway.connect()
+        wire.call_json.reset_mock()
+        wire.call_json.side_effect = sdk.GatewayError(502, "private")
+        reopen = Mock(side_effect=open_error)
+        monkeypatch.setattr(sdk, "Gateway", reopen)
+        with pytest.raises(MuseRequestError) as caught:
+            await gateway.poll_session_events(None, 0)
+        wire.call_json.assert_called_once()
+        reopen.assert_called_once()
+        assert failure_fields(caught.value) == expected
+        assert "HTTP 502" in caplog.text and "自动重连失败" in caplog.text
+        reason = expected.get("failure") or f"HTTP {expected['status_code']}"
+        assert f"自动重连失败（{reason}）" in caplog.text
+        assert "private" not in caplog.text and "private" not in str(caught.value)
+    finally:
+        await gateway.close()
+
+
+async def test_account_proxy_failure_is_classified_before_gateway_open(settings, wire):
+    resolver = Mock(side_effect=AccountProxyError("private-node"))
+    gateway = MuseGateway(settings, account_proxy_resolver=resolver)
+    with pytest.raises(MuseGatewayError) as caught:
+        await gateway.poll_session_events(None, 0)
+    assert failure_fields(caught.value) == {"failure": "proxy"}
+    wire.call_json.assert_not_called()
+
+
 async def test_poll_errors_are_logged_once_per_episode_with_recovery(tmp_path, caplog):
+    caplog.set_level("INFO", logger="muse_connect.muse.watcher")
     ctx = build_runtime(isolated_settings(tmp_path)).state.context
     await ctx.store.initialize()
     try:
@@ -240,8 +288,10 @@ async def test_poll_errors_are_logged_once_per_episode_with_recovery(tmp_path, c
         assert not failed["ok"] and "超时" in failed["error"]
         assert "private" not in failed["error"] and "private" not in caplog.text
         assert caplog.text.count("Muse watcher will retry") == 1
+        assert "reason=timeout" in caplog.text
         ctx.watcher.muse.poll_session_events = poll
         assert (await ctx.watcher.poll_now())["ok"]
+        assert caplog.text.count("Muse watcher recovered (failures=2)") == 1
         report = await support_report(
             await ctx.store.list_activities(), None, ctx, service=True, mock=True
         )

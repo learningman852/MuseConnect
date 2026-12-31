@@ -28,7 +28,7 @@ from muse_cli import gateway as sdk
 from muse_cli.bridge import approval_row
 
 from muse_connect.config import Settings
-from muse_connect.core.diagnostics import MuseRequestError
+from muse_connect.core.diagnostics import MuseRequestError, failure_reason, transport_failure
 from muse_connect.core.formatter import is_http_link, strip_muse_placeholders
 from muse_connect.models import (
     ApprovalChoice,
@@ -119,7 +119,9 @@ _T = TypeVar("_T")
 
 
 def _format_transient_reason(exc: Exception) -> str:
-    return f"HTTP {exc.status}" if isinstance(exc, sdk.GatewayError) else type(exc).__name__
+    if isinstance(exc, sdk.GatewayError) and 100 <= _int(exc.status) <= 599:
+        return f"HTTP {exc.status}"
+    return type(exc).__name__
 
 
 def _send_envelope_chunked(gw: Any, service_id: int, frame_bytes: bytes) -> None:
@@ -273,10 +275,9 @@ def _upstream_error(operation: str, exc: Exception, *, opening: bool = False) ->
         if status == 401 or (opening and status == 403):
             return MuseAuthError(_AUTH_EXPIRED)
     detail = f"（HTTP {status}）" if status > 0 else ""
-    result = "超时" if isinstance(exc, TimeoutError) else "失败"
-    return MuseRequestError(
-        f"Muse {operation}{result}{detail}。", timeout=isinstance(exc, TimeoutError), status=status
-    )
+    failure = transport_failure(exc)
+    result = "超时" if failure == "timeout" else "失败"
+    return MuseRequestError(f"Muse {operation}{result}{detail}。", failure=failure, status=status)
 
 
 def _seq(event: dict[str, Any]) -> int:
@@ -826,8 +827,11 @@ class MuseGateway(MuseClient):
                 try:
                     gw = self._ensure_gateway()
                     result = fn(gw)
-                except MuseError:
-                    _LOG.warning("Muse %s遇到失效连接（%s），自动重连失败。", operation, reason)
+                except MuseError as retry_error:
+                    _LOG.warning(
+                        "Muse %s遇到失效连接（%s），自动重连失败（%s）。",
+                        operation, reason, failure_reason(retry_error),
+                    )
                     raise
                 except Exception as retry_exc:
                     if real_sdk and login is not None and self._is_gateway_http_5xx(retry_exc):
