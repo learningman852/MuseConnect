@@ -10,6 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 from muse_cli import gateway as sdk
 
+from muse_connect.core.diagnostics import MuseRequestError
 from muse_connect.main import build_runtime
 from muse_connect.models import ActivityEvent
 from muse_connect.muse.approvals import ApprovalReadError
@@ -211,7 +212,9 @@ def test_web_gateway_error_keeps_operation_and_http_status_only(settings, wire):
     settings.muse_watch_interval_sec = 60
     settings.admin_token = "local-test"
     wire.responses["egress.approvals"] = {"pending_approvals": []}
-    with TestClient(build_runtime(settings), headers=HEADERS) as client:
+    app = build_runtime(settings)
+    with TestClient(app, headers=HEADERS) as client:
+        client.portal.call(wait_until, lambda: app.state.context.watcher.last_poll_at is not None)
         wire.call_json.side_effect = sdk.GatewayError(429, "private response and token")
         result = client.get("/api/chats/messages?session_id=private-chat")
         assert result.status_code == 502
@@ -222,7 +225,7 @@ def test_web_gateway_error_keeps_operation_and_http_status_only(settings, wire):
         assert row["duration_ms"] >= 0
 
 
-async def test_poll_errors_are_logged_once_per_episode_with_recovery(tmp_path):
+async def test_poll_errors_are_logged_once_per_episode_with_recovery(tmp_path, caplog):
     ctx = build_runtime(isolated_settings(tmp_path)).state.context
     await ctx.store.initialize()
     try:
@@ -230,10 +233,15 @@ async def test_poll_errors_are_logged_once_per_episode_with_recovery(tmp_path):
         await ctx.watcher.poll_once()
         poll = ctx.watcher.muse.poll_session_events
         ctx.watcher.muse.poll_session_events = AsyncMock(side_effect=TimeoutError("private"))
+        ctx.watcher.poll_interval = 2.5
         await ctx.watcher.poll_once()
-        await ctx.watcher.poll_once()
+        ctx.watcher.wake()
+        failed = await ctx.watcher.poll_now()
+        assert not failed["ok"] and "超时" in failed["error"]
+        assert "private" not in failed["error"] and "private" not in caplog.text
+        assert caplog.text.count("Muse watcher will retry") == 1
         ctx.watcher.muse.poll_session_events = poll
-        await ctx.watcher.poll_once()
+        assert (await ctx.watcher.poll_now())["ok"]
         report = await support_report(
             await ctx.store.list_activities(), None, ctx, service=True, mock=True
         )
@@ -243,9 +251,33 @@ async def test_poll_errors_are_logged_once_per_episode_with_recovery(tmp_path):
             "WATCH_POLL_RECOVERED",
         ]
         assert report["events"][0]["failure"] == "timeout"
+        assert report["events"][0]["retry_sec"] == 5
+        assert report["events"][1]["failures"] == 2
     finally:
         await ctx.muse.close()
         await ctx.store.close()
+
+
+def test_manual_poll_returns_safe_hint_and_records_recovery(tmp_path):
+    app = build_runtime(isolated_settings(
+        tmp_path, MUSE_WATCH_INTERVAL_SEC=60, ADMIN_TOKEN=HEADERS["Authorization"].split()[-1],
+    ))
+    ctx = app.state.context
+    with TestClient(app, headers=HEADERS) as client:
+        client.portal.call(wait_until, lambda: ctx.watcher.last_poll_at is not None)
+        poll = ctx.watcher.muse.poll_session_events
+        ctx.watcher.muse.poll_session_events = AsyncMock(side_effect=MuseRequestError("private-sentinel", status=429))
+        for _ in range(2):
+            response = client.post("/api/push/poll-now")
+            assert response.status_code == 200 and not response.json()["ok"]
+            assert "HTTP 429" in response.json()["error"] and "private-sentinel" not in response.text
+        ctx.watcher.muse.poll_session_events = poll
+        assert client.post("/api/push/poll-now").json()["ok"]
+        report = client.get("/api/activities/export")
+        assert "private-sentinel" not in report.text
+        events = [row for row in report.json()["events"] if row.get("code", "").startswith("WATCH_POLL_")]
+        assert [row["code"] for row in events] == ["WATCH_POLL_FAILED", "WATCH_POLL_RECOVERED"]
+        assert events[0]["status_code"] == 429 and events[1]["failures"] == 2
 
 
 def test_offline_profile_can_export_after_restart_without_login(tmp_path, monkeypatch):

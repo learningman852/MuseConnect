@@ -40,7 +40,11 @@ def require(condition, message):
 
 def docker(*args, stdin=None):
     result = subprocess.run(["docker", *args], input=stdin, capture_output=True, text=True, encoding="utf-8")
-    require(result.returncode == 0, f"Docker {args[0]} 执行失败，请核对本地日志。")
+    operation = args[0]
+    if operation == 'compose':
+        action = next((arg for arg in args if arg in ('config', 'ps', 'up', 'down', 'exec')), '')
+        operation = f'compose {action}'.strip()
+    require(result.returncode == 0, f"Docker {operation} 执行失败（退出码 {result.returncode}），请核对本地日志。")
     return result.stdout.strip()
 
 
@@ -68,6 +72,18 @@ def check_instances(containers, expected, env):
             require(not bots.intersection(pattern.findall(str(item['Config']['Env']))),
                     '其他运行容器使用了相同的 Telegram Bot。')
     require(apps == ({expected} if expected else set()), '未能确认唯一运行实例，禁止双开。')
+
+
+def check_writers(containers, data, app, browser):
+    for item in containers:
+        if item['Id'] in (app, browser):
+            continue
+        for mount in item.get('Mounts', []):
+            if not mount.get('RW') or not mount.get('Source'):
+                continue
+            source = Path(mount['Source']).resolve()
+            require(not source.is_relative_to(data), '其他运行容器可写入现用数据或子目录，请先排查共享挂载。')
+            require(not data.is_relative_to(source), '其他运行容器有数据父目录的可写共享挂载，请先隔离再升级。')
 
 
 def browser_idle(container, *, wait=False):
@@ -114,14 +130,18 @@ def browser_plan(containers, networks, data, env, config):
         and config['services'].get(BROWSER, {}).get('image') == info['Image']), '无法识别浏览器镜像。')
     mounts = info['Mounts']
     directory = data / PROFILES
+    if BROWSER in config['services']:
+        declared = config['services'][BROWSER].get('volumes', [])
+        require(len(declared) == len(mounts) and (not declared or (
+            declared[0].get('type') == 'bind' and declared[0].get('target') == PROFILE_TARGET
+            and not declared[0].get('read_only') and directory.is_dir()
+            and Path(declared[0]['source']).resolve() == directory
+        )), '浏览器实际挂载与 Compose 不一致。')
     if mounts:
         mount = mounts[0]
         require(len(mounts) == 1 and mount['Destination'] == PROFILE_TARGET and mount['Type'] == 'bind'
                 and mount['RW'] and directory.is_dir() and not directory.is_symlink()
                 and directory.samefile(mount['Source']), '浏览器挂载未指向现用 data 的独立可写目录。')
-    else:
-        require(BROWSER not in config['services'] or not config['services'][BROWSER].get('volumes'),
-                '浏览器实际挂载与 Compose 不一致。')
     browser_idle(info['Id'])
     require(docker('exec', info['Id'], 'id', '-u') == '1200' and docker('exec', info['Id'], 'id', '-g') == '1201',
             '登录浏览器 UID/GID 与预期不符。')
@@ -133,7 +153,8 @@ def browser_plan(containers, networks, data, env, config):
     for key in ('SE_NODE_SESSION_TIMEOUT', 'SE_SESSION_REQUEST_TIMEOUT'):
         require(options.get(key, '').isdigit(), '浏览器超时配置无效。')
         allowed[key] = options[key]
-    if not mounts or directory.stat().st_uid != 1200 or directory.stat().st_mode & 0o777 != 0o700:
+    current = directory.stat() if mounts else None
+    if not current or (current.st_uid, current.st_gid, current.st_mode & 0o777) != (1200, 1201, 0o700):
         print('旧浏览器目录缺失或权限不符，仅在新副本中创建或修正。')
     env['MUSE_BROWSER_LOGIN'] = 'embedded'
     service = {
@@ -275,6 +296,7 @@ def discover(root, image):
         networks[LOGIN_NETWORK] = {}
         service['networks'][LOGIN_NETWORK] = {}
         print('登录浏览器已空闲，候选项目使用独立网络和新副本的可写 Profile 挂载。')
+    check_writers(containers, data, old, old_browser)
     for field in ('depends_on', 'build', 'container_name', 'pull_policy', 'env_file', 'healthcheck'):
         service.pop(field, None)
     service['image'] = docker('image', 'inspect', '--format', '{{.Id}}', image)
@@ -313,8 +335,14 @@ asyncio.run(main())
 """
 
 
+def check_output_mode(mode):
+    require(mode & 0o777 == 0o700, '请使用权限为 700 的私有快照父目录。')
+
+
 def check_tree(data, output):
     require(output.is_dir(), '快照父目录不存在。')
+    if os.name == 'posix':
+        check_output_mode(output.stat().st_mode)
     require(not output.is_relative_to(data), "快照不能在原数据目录中。")
     size = 0
     def fail_scan(error):
@@ -384,7 +412,6 @@ def upgrade(root, image, output, apply):
     require(os.name == 'posix' and os.geteuid() == 0, '正式升级需要在 NAS 本机以 root 执行。')
     import fcntl
 
-    require(output.stat().st_mode & 0o077 == 0, '正式升级需要私有快照目录（权限 700）。')
     with (root / '.nas-upgrade.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         current = discover(root, image)
@@ -426,7 +453,9 @@ def switch(root, output, old, data, files, config, old_browser=None):
     command = candidate_config(config, stage, dry_run=False)
     print(f'升级目录 {stage}，原容器 {old}，请妥善保存。', flush=True)
     started = False
-    check_instances(running(), old, service['environment'])
+    containers = running()
+    check_instances(containers, old, service['environment'])
+    check_writers(containers, data, old, old_browser)
     if old_browser:
         browser_idle(old_browser)
     try:
@@ -436,7 +465,9 @@ def switch(root, output, old, data, files, config, old_browser=None):
             browser_idle(old_browser)
             docker('stop', '-t', '60', old_browser)
             require(stopped(old_browser), '旧浏览器未停止。')
-        check_instances(running(), None, service['environment'])
+        containers = running()
+        check_instances(containers, None, service['environment'])
+        check_writers(containers, data, None, None)
         check_tree(data, output)
         before = inventory(data)
         shutil.copytree(data, snapshot / 'data')

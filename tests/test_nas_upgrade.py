@@ -15,12 +15,19 @@ from muse_connect.store import SCHEMA_SQL
 
 @pytest.fixture
 def deployment(tmp_path, monkeypatch):
-    root = tmp_path / 'old'
+    return make_deployment(tmp_path / 'old', monkeypatch)
+
+
+def make_deployment(root, monkeypatch, *, staged=False):
+    if os.name == 'posix':
+        root.parent.chmod(0o700)
     data = root / 'data'
     (data / 'muse-cli').mkdir(parents=True)
     (data / 'account-proxy').mkdir()
-    (root / 'docker-compose.yml').touch()
-    (root / '.env').write_text('private-sentinel')
+    compose = root / ('compose.json' if staged else 'docker-compose.yml')
+    compose.touch()
+    if not staged:
+        (root / '.env').write_text('private-sentinel')
     key = Fernet.generate_key()
     (data / nas.KEY).write_bytes(key)
     (data / nas.SOURCE).write_bytes(Fernet(key).encrypt(b'{}'))
@@ -49,7 +56,7 @@ def deployment(tmp_path, monkeypatch):
     info.update(Id='old-service', Name='/old', Image=service['image'])
     info['Config'].update(Image=service['image'], Labels={
         nas.PROJECT: root.name, nas.SERVICE_LABEL: nas.SERVICE,
-        nas.PROJECT + '.working_dir': str(root), nas.PROJECT + '.config_files': str(root / 'docker-compose.yml'),
+        nas.PROJECT + '.working_dir': str(root), nas.PROJECT + '.config_files': str(compose),
     })
     config = {'name': root.name, 'services': {nas.SERVICE: service}, 'networks': {'default': {'name': 'old_default'}}}
     calls = []
@@ -155,6 +162,21 @@ def deployment(tmp_path, monkeypatch):
     return root, data, info, calls, docker, service
 
 
+def test_docker_failure_identifies_operation_without_exposing_details(monkeypatch):
+    result = subprocess.CompletedProcess([], 17, stderr='private-sentinel')
+    monkeypatch.setattr(nas.subprocess, 'run', Mock(return_value=result))
+    with pytest.raises(nas.Blocked, match='compose up.*17') as failure:
+        nas.docker('compose', '-f', 'private-sentinel', 'up', '-d')
+    assert 'private-sentinel' not in str(failure.value)
+
+
+def test_private_output_permissions():
+    nas.check_output_mode(0o40700)
+    for mode in (0o755, 0o770, 0o777, 0o500, 0o000):
+        with pytest.raises(nas.Blocked, match='700'):
+            nas.check_output_mode(mode)
+
+
 def test_dry_run_no_mutation_and_reject_wrong_mount(deployment, capsys):
     root, data, info, calls, _, _ = deployment
     nas.main(['--root', str(root), '--dry-run', '--image', 'local'])
@@ -230,19 +252,9 @@ def test_custom_service_fields_still_block(deployment, key, value):
 
 
 @pytest.fixture
-def stage_deployment(deployment):
-    old, _, info, calls, docker, service = deployment
-    root = old.rename(old.parent / 'muse-stage-tower')
-    data = root / 'data'
-    (root / '.env').unlink()
-    (root / 'docker-compose.yml').rename(root / 'compose.json')
-    docker.root = root
-    docker.config['name'] = root.name
-    info['Config']['Labels'].update({nas.PROJECT: root.name, nas.PROJECT + '.working_dir': str(root),
-                                     nas.PROJECT + '.config_files': str(root / 'compose.json')})
+def stage_deployment(tmp_path, monkeypatch):
+    root, data, info, calls, docker, service = make_deployment(tmp_path / 'muse-stage-tower', monkeypatch, staged=True)
     info['Config']['Env'] = [f'{key}={value}' for key, value in service['environment'].items()]
-    for mount, volume in zip(info['Mounts'], service['volumes'], strict=True):
-        mount['Source'] = volume['source'] = str(root / Path(mount['Source']).relative_to(old))
     profiles = data / nas.PROFILES
     profiles.mkdir()
     (profiles / 'fixture').write_bytes(b'private-sentinel')
@@ -337,6 +349,58 @@ def test_second_upgrade_uses_first_generation_and_preserves_profiles(stage_deplo
     for directory in (first, second, second / 'snapshot'):
         assert (directory / 'data' / nas.PROFILES / 'fixture').read_bytes() == b'first-generation'
     assert (data / nas.PROFILES / 'fixture').read_bytes() == b'private-sentinel'
+
+
+@pytest.mark.parametrize('relation', ['same', 'parent', 'child', 'file', 'readonly', 'sibling'])
+def test_preflight_detects_shared_data_writers(stage_deployment, relation):
+    root, data, _, calls, docker, _ = stage_deployment
+    source = {'parent': root, 'child': data / nas.PROFILES, 'file': data / nas.DB,
+              'sibling': root / 'data-other'}.get(relation, data)
+    docker.active['writer'] = {
+        'Id': 'writer', 'Name': '/unrelated', 'Config': {'Image': 'other', 'Env': []},
+        'Mounts': [{'Source': str(source), 'RW': relation != 'readonly'}],
+        'NetworkSettings': {'Networks': {}},
+    }
+    if relation in ('readonly', 'sibling'):
+        nas.upgrade(root, 'local', root.parent, False)
+    else:
+        with pytest.raises(nas.Blocked, match='共享挂载'):
+            nas.upgrade(root, 'local', root.parent, False)
+    assert not any(call[0] == 'stop' for call in calls)
+
+
+@pytest.mark.parametrize('drift', ['path', 'readonly', 'missing'])
+def test_preflight_rejects_changed_browser_compose_mount(stage_deployment, drift):
+    root, data, _, calls, docker, _ = stage_deployment
+    docker.active['browser']['Config']['Labels'] = {nas.PROJECT: root.name, nas.SERVICE_LABEL: nas.BROWSER}
+    volume = {'type': 'bind', 'source': str(data if drift == 'path' else data / nas.PROFILES),
+              'target': nas.PROFILE_TARGET, 'read_only': drift == 'readonly'}
+    docker.config['services'][nas.BROWSER] = {'volumes': [] if drift == 'missing' else [volume]}
+    with pytest.raises(nas.Blocked, match='浏览器实际挂载'):
+        nas.upgrade(root, 'local', root.parent, False)
+    assert not any(call[0] == 'stop' for call in calls)
+
+
+def test_writer_appearing_after_stop_aborts_before_data_copy(stage_deployment, monkeypatch):
+    root, data, _, calls, docker, _ = stage_deployment
+    args = nas.discover(root, 'local')
+
+    def late_writer(*command, stdin=None):
+        result = docker(*command, stdin=stdin)
+        if command[0] == 'stop' and command[-1] == docker.browser:
+            docker.active['writer'] = {
+                'Id': 'writer', 'Name': '/other', 'Config': {'Image': 'other', 'Env': []},
+                'Mounts': [{'Source': str(data.parent), 'RW': True}],
+            }
+        return result
+
+    monkeypatch.setattr(nas, 'docker', late_writer)
+    with pytest.raises(nas.Blocked, match='父目录'):
+        nas.switch(root, root.parent, *args)
+    assert not any(call[0] == 'run' or 'up' in call for call in calls)
+    assert [call for call in calls if call[0] == 'start'] == [('start', docker.browser), ('start', docker.app)]
+    stage = next(path for path in root.parent.glob('muse-stage-*') if path != root)
+    assert not (stage / 'snapshot' / 'data').exists() and not (stage / 'data').exists()
 
 
 @pytest.mark.parametrize('failure', ['busy', 'second', 'watchtower', 'path', 'profile-drift', 'config-file',

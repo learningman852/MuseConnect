@@ -8,6 +8,7 @@ import sqlite3
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from datetime import datetime, timedelta
+from math import ceil
 from time import monotonic
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -29,6 +30,21 @@ if TYPE_CHECKING:
 
 _LOG = logging.getLogger(__name__)
 _CURSOR_KEY = "muse:main_last_seq"
+
+
+def _poll_error_hint(error: Exception) -> str:
+    fields = failure_fields(error)
+    if status := fields.get("status_code"):
+        if status == 429:
+            return "Muse 请求过于频繁（HTTP 429），请等待自动重试。"
+        return f"Muse 轮询失败（HTTP {status}），将自动重试。"
+    if isinstance(error, sqlite3.Error):
+        return "本地数据库操作失败，请检查磁盘空间和目录权限。"
+    return {
+        "timeout": "Muse 轮询超时，请检查网络和代理。",
+        "connection": "无法连接 Muse，请检查网络和代理。",
+        "proxy": "Muse 代理不可用，请检查代理配置。",
+    }.get(fields.get("failure"), "Muse 轮询失败，将自动重试。请在活动记录中查看详情。")
 
 
 class WatcherGateway:
@@ -92,6 +108,7 @@ class MuseWatcher:
         self._on_followup = on_followup
         self._auth_alerted = False
         self._failures = 0
+        self._poll_errors = 0
         self._failed_sessions: set[str] = set()
         self._poll_lock = asyncio.Lock()
         self._wake_event = asyncio.Event()
@@ -142,12 +159,14 @@ class MuseWatcher:
         self.approvals.wake()
         self._wake_event.set()
 
+    def _poll_delay(self) -> float:
+        return min(max(60.0, self.poll_interval), self.poll_interval * 2**self._failures)
+
     async def _run(self, *, first_poll: bool = False) -> None:
         if first_poll:
             await self.poll_once()
         while True:
-            ceiling = max(60.0, self.poll_interval)
-            delay = min(ceiling, self.poll_interval * 2**self._failures)
+            delay = self._poll_delay()
             # Keep the wait in this task: on Python 3.11 wait_for can swallow a
             # simultaneous stop() when its child has just handled a wake().
             with suppress(TimeoutError):
@@ -382,7 +401,7 @@ class MuseWatcher:
             except Exception as exc:
                 if sid not in self._failed_sessions:
                     self._failed_sessions.add(sid)
-                    _LOG.warning("Muse watcher skipped side chat %r (%s)", sid, type(exc).__name__)
+                    _LOG.warning("Muse watcher skipped side chat (%s)", type(exc).__name__)
                     await self._network_event("Muse 子对话轮询失败", "WATCH_SIDE_FAILED", sid, exc)
             else:
                 if sid in self._failed_sessions:
@@ -486,14 +505,23 @@ class MuseWatcher:
                 except Exception as error:
                     _LOG.warning("Muse auth alert failed (%s)", type(error).__name__)
         except Exception as exc:
-            self.last_error = f"{type(exc).__name__}: {exc}"
+            self.last_error = _poll_error_hint(exc)
             self._failures = min(6, self._failures + 1)
-            _LOG.warning("Muse watcher will retry (%s)", type(exc).__name__)
-            if self._failures == 1:
-                await self._network_event("Muse 消息轮询失败", "WATCH_POLL_FAILED", error=exc)
+            self._poll_errors += 1
+            if self._poll_errors == 1:
+                retry_sec = ceil(self._poll_delay())
+                _LOG.warning("Muse watcher will retry (%s, retry_sec=%d)", type(exc).__name__, retry_sec)
+                await self._network_event(
+                    "Muse 消息轮询失败", "WATCH_POLL_FAILED", error=exc,
+                    detail=self.last_error, metadata={"retry_sec": retry_sec},
+                )
         else:
-            if self._failures and not self._auth_alerted:
-                await self._network_event("Muse 消息轮询已恢复", "WATCH_POLL_RECOVERED")
+            if self._poll_errors:
+                await self._network_event(
+                    "Muse 消息轮询已恢复", "WATCH_POLL_RECOVERED",
+                    metadata={"failures": self._poll_errors},
+                )
+                self._poll_errors = 0
             self.last_error = None
             self._auth_alerted = False
             self._failures = 0

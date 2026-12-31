@@ -238,7 +238,8 @@ async def test_deleted_side_chat_leaves_other_chats_and_approvals_running(
     report = await watcher.poll_now()
 
     assert report["ok"] and report["watched_sessions"] == 3 and report["forwarded"] == 2
-    assert "skipped side chat 'deleted' (MuseGatewayError)" in caplog.text
+    assert "skipped side chat (MuseGatewayError)" in caplog.text
+    assert "'deleted'" not in caplog.text
     watcher.on_proactive_message.assert_awaited_once_with(main)
     deliver.assert_awaited_once_with([healthy], side)
     watcher.on_approval.assert_awaited_once_with(approval)
@@ -289,7 +290,7 @@ async def test_disabled_push_polls_only_approvals_and_resumes_without_replay(moc
 @pytest.mark.parametrize(
     ("failing_session", "error", "expected"),
     [
-        (None, MuseGatewayError("offline"), "MuseGatewayError: offline"),
+        (None, MuseGatewayError("offline"), "Muse 轮询失败，将自动重试。请在活动记录中查看详情。"),
         (MOCK_SIDE, MuseAuthError("Cookie expired"), "Cookie expired"),
     ],
 )
