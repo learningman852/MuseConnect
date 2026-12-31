@@ -718,7 +718,20 @@ def test_cdp_mode_binds_loopback_target_and_streams_without_vnc(browser, monkeyp
     assert displays[0].stopped
 
 
-def test_cdp_launch_arguments_and_loopback_debugger_discovery(monkeypatch):
+@pytest.mark.parametrize('mode', ['embedded', 'docker'])
+def test_remote_driver_owns_profile_directory(monkeypatch, mode):
+    from selenium import webdriver
+
+    remote = Mock()
+    monkeypatch.setattr(webdriver, 'Remote', remote)
+    monkeypatch.setattr(Path, 'mkdir', Mock(side_effect=AssertionError('local mkdir')))
+    window = LoginWindow(mode, None, profile_dir='/home/seluser/browser-profiles/fixture')
+    window.open()
+    assert '--user-data-dir=/home/seluser/browser-profiles/fixture' in remote.call_args.kwargs['options'].arguments
+    window.close()
+
+
+def test_cdp_launch_arguments_and_loopback_debugger_discovery(monkeypatch, tmp_path):
     from selenium import webdriver
     from selenium.webdriver.common.selenium_manager import SeleniumManager
 
@@ -756,7 +769,7 @@ def test_cdp_launch_arguments_and_loopback_debugger_discovery(monkeypatch):
     monkeypatch.setattr(webdriver, "Chrome", chrome)
     monkeypatch.setattr(login_window, "build_opener", lambda _: Opener())
     monkeypatch.setattr(login_window.sys, "platform", "win32")
-    profile_dir = Path("browser-profile-fixture")
+    profile_dir = tmp_path / "browser-profile-fixture"
     window = LoginWindow("cdp:chrome", None, profile_dir=profile_dir)
     window.open()
     arguments = chrome.call_args.kwargs["options"].arguments

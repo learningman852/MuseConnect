@@ -22,6 +22,7 @@ from muse_connect.models import (
 from muse_connect.muse.gateway import _event_text, _extract_choices
 from muse_connect.muse.mock import MockMuseGateway
 from muse_connect.store import StateStore
+from tests.async_checks import wait_for_outbox
 
 
 class _RecordingAdapter(ChannelAdapter):
@@ -291,6 +292,7 @@ async def test_proactive_push_delivers_telegram_choice_buttons_and_qq_numbered_t
             ],
         )
         await router.handle_proactive_message(proactive)
+        await wait_for_outbox(router, 2)
         assert len(tg.sent) == 1
         assert tg.sent[0].buttons is not None
         assert [r[0]["text"] for r in tg.sent[0].buttons] == ["是我本人操作的", "不是我操作的"]
@@ -298,6 +300,7 @@ async def test_proactive_push_delivers_telegram_choice_buttons_and_qq_numbered_t
         assert "1. 是我本人操作的" in qq.sent[0].text
         assert "2. 不是我操作的" in qq.sent[0].text
     finally:
+        await router.stop_outbox_worker()
         await store.close()
 
 

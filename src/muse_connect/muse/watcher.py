@@ -103,6 +103,7 @@ class MuseWatcher:
         self._session_active: dict[str, datetime] = {}
         self._push_disabled_warned_at: float = 0.0
         self._push_was_disabled: bool = False
+        self._resume_snapshots: set[str] = set()
         self._last_approval_only_poll_at: float = 0.0
         self._in_flight_since: dict[str | None, datetime] = {}
 
@@ -340,10 +341,14 @@ class MuseWatcher:
                 candidates.append(seen)
             active_at = max(candidates) if candidates else None
             # Idle historical bindings still poll, just at a reduced cadence.
-            if sid not in direct and active_at is None and self._bound_tick % 4:
+            if sid not in direct and sid not in self._resume_snapshots and active_at is None and self._bound_tick % 4:
                 continue
             try:
                 key = f"muse:session_last_seq:{sid}"
+                if sid in self._resume_snapshots and sid not in direct:
+                    await self._snapshot_cursor(sid, key)
+                    self._resume_snapshots.discard(sid)
+                    continue
                 stored = await self.store.get_kv(key)
                 cursor = None
                 if stored is not None:
@@ -458,9 +463,15 @@ class MuseWatcher:
                     self._last_approval_only_poll_at = now
                     await self._poll_approvals()
                 return
-            if getattr(self, "_push_was_disabled", False):
-                self._push_was_disabled = False
+            if self._push_was_disabled:
+                self._resume_snapshots = {
+                    binding.muse_session_id for binding in await self.store.list_bindings()
+                    if binding.muse_session_id is not None
+                }
+                if self._followup_cursors:
+                    self._resume_snapshots.difference_update(self._followup_cursors())
                 self.main_last_seq = await self._snapshot_cursor(None, _CURSOR_KEY)
+                self._push_was_disabled = False
             await self._poll_main(include_quoted=include_quoted, push_enabled=push_enabled)
             await self._poll_bound_sessions(include_quoted=include_quoted, push_enabled=push_enabled)
 

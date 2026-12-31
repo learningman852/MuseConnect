@@ -504,6 +504,9 @@ EOF
   # Container runs as non-root UID 10001 (muse)
   if [ "$(id -u)" -eq 0 ] || [ -n "$SUDO" ]; then
     run_root chown 10001:10001 "${INSTALL_DIR}/data" || die "无法设置数据目录权限。"
+    if [ "$USE_BROWSER" = "true" ]; then
+      run_root install -d -o 1200 -g 1201 -m 0700 "${INSTALL_DIR}/data/browser-profiles" || die "无法设置浏览器目录权限。"
+    fi
   else
     die "请以 root 或 sudo 运行以设置 data/ 所有者为 UID 10001，不能放宽凭据目录权限。"
   fi

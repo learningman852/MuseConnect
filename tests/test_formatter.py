@@ -22,6 +22,7 @@ from muse_connect.models import (
 )
 from muse_connect.muse.mock import MockMuseGateway
 from muse_connect.store import StateStore
+from tests.async_checks import wait_for_outbox
 
 
 def test_empty_and_short_messages() -> None:
@@ -276,6 +277,7 @@ async def test_router_proactive_and_approval_deliver_clean_plain_text_to_qq(tmp_
                 text="**📅 提示 1：安排一个任务**\n\n- 支持 `定时任务`\n\n[[hatch_widget:widget-1]]",
             )
         )
+        await wait_for_outbox(router, 1)
         assert len(qq.sent) == 1
         assert qq.sent[0].text == "[Muse 主动消息]\n📅 提示 1：安排一个任务\n\n• 支持 定时任务"
 
@@ -297,4 +299,5 @@ async def test_router_proactive_and_approval_deliver_clean_plain_text_to_qq(tmp_
         assert "执行 send_email 操作" in approval_text
         assert "allow_once (本次允许)" in approval_text
     finally:
+        await router.stop_outbox_worker()
         await store.close()

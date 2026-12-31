@@ -14,6 +14,7 @@ from muse_connect.channels.dingtalk import DingTalkAdapter
 from muse_connect.main import build_runtime
 from muse_connect.models import ChannelType, ChatScope, SessionBinding
 from muse_connect.muse import followups, gateway
+from tests.async_checks import wait_for_outbox
 from tests.test_dingtalk_discord import _WEBHOOK, _dt_message, _dt_token, _dt_webhook
 from tests.test_dingtalk_discord import mock_http as mock_http
 from tests.test_muse import AT_MS, chat_event
@@ -67,6 +68,7 @@ async def ding(settings, wire, mock_http):
         await context.watcher.poll_once()
         yield context, adapter, sent
     finally:
+        await context.router.stop_outbox_worker()
         await adapter.stop()
         await context.muse.close()
         await context.store.close()
@@ -161,6 +163,7 @@ async def test_shared_main_does_not_leak_replies_to_another_admin(ding, wire):
         ]
     )
     await context.watcher.poll_once()
+    await wait_for_outbox(context.router, 2)
     assert sent == [
         ("staff-1", "正在清点"),
         ("staff-1", "第二条"),

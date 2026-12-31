@@ -124,11 +124,13 @@ class LoginWindow:
         options.add_argument("--no-first-run")
         options.add_argument("--disable-sync")
         if self.profile_dir:
-            self.profile_dir.mkdir(parents=True, exist_ok=True)
-            if os.name == "posix":
-                with suppress(OSError):
-                    os.chmod(self.profile_dir, 0o700)
-            options.add_argument(f"--user-data-dir={self.profile_dir}")
+            remote = self.mode in ("docker", "embedded")
+            if not remote:
+                self.profile_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                if os.name == "posix":
+                    self.profile_dir.chmod(0o700)
+            directory = self.profile_dir.as_posix() if remote else str(self.profile_dir)
+            options.add_argument(f"--user-data-dir={directory}")
         options.add_experimental_option(
             "prefs",
             {

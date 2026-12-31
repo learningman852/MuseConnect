@@ -38,6 +38,7 @@ from muse_connect.muse.media import (
 from muse_connect.muse.mock import MockMuseGateway
 from muse_connect.muse.watcher import MuseWatcher
 from muse_connect.store import StateStore
+from tests.async_checks import wait_until
 
 AT_MS = 1_767_225_600_123
 
@@ -1584,6 +1585,7 @@ async def test_watcher_background_task_resumes_after_network_error(settings, sto
     watcher = make_watcher(gateway, store, on_proactive_message=callback, poll_interval=0.01)
     await watcher.start()
     try:
+        await wait_until(lambda: watcher.last_poll_at is not None and watcher.last_error)
         monkeypatch.setattr(gateway, "poll_session_events", real_poll)
         new = gateway.enqueue_proactive_message("恢复后送达")
         await asyncio.wait_for(delivered.wait(), timeout=2)

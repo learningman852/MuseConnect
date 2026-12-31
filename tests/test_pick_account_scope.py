@@ -7,6 +7,7 @@ on non-default bots as expired.
 import asyncio
 import sys
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -76,36 +77,37 @@ def test_non_default_push_pick_resolves():
     inbound_key = _inbound_key(router, "saorui")
     assert owner_key == inbound_key
     assert owner_key.endswith(":acct:saorui")
-    picked, _base, is_token = router._resolve_pick(inbound_key, token)
-    assert picked == "选项一" and is_token
+    picked, _base, is_token, session = router._resolve_pick(inbound_key, token)
+    assert picked == "选项一" and is_token and session is None
 
 
 def test_non_default_explicit_target_account_resolves():
     router = _router("saorui")
     token, _owner = _push_token(router, target_account_id="saorui")
-    picked, _base, is_token = router._resolve_pick(
+    picked, _base, is_token, session = router._resolve_pick(
         _inbound_key(router, "saorui"), token
     )
-    assert picked == "选项一" and is_token
+    assert picked == "选项一" and is_token and session is None
 
 
 def test_default_push_pick_still_resolves():
     router = _router("default")
     token, owner_key = _push_token(router)
     assert ":acct:" not in owner_key
-    picked, _base, is_token = router._resolve_pick(
+    picked, _base, is_token, session = router._resolve_pick(
         _inbound_key(router, "default"), token
     )
-    assert picked == "选项一" and is_token
+    assert picked == "选项一" and is_token and session is None
 
 
 def test_cross_account_click_rejected():
     router = _router("saorui")
     token, _owner = _push_token(router)
-    picked, _base, is_token = router._resolve_pick(
+    picked, _base, is_token, session = router._resolve_pick(
         _inbound_key(router, "other-acct"), token
     )
-    assert picked is None and is_token
+    assert picked is None and is_token and session is None
+    assert router._resolve_pick(_inbound_key(router, "saorui"), token)[0] == "选项一"
 
 
 class _FakeStore:
@@ -140,6 +142,7 @@ def test_interactive_pick_survives_restart_non_default():
         _text, buttons = router._format_choices_for_channel(
             ChannelType.TELEGRAM, key, "要建吗？",
             [MuseChoiceGroup(options=["帮我建", "先看看"])],
+            session_id="fixture-side",
         )
         await router._persist_pick_state()
         return buttons[0][0]["callback_data"].removeprefix("pick:")
@@ -150,8 +153,8 @@ def test_interactive_pick_survives_restart_non_default():
     # Simulate container restart: fresh router, same profile store.
     router2 = _persistent_router("muse4", store)
     asyncio.run(router2._ensure_pick_loaded())
-    picked, _base, is_token = router2._resolve_pick(key, token)
-    assert picked == "帮我建" and is_token
+    picked, _base, is_token, session = router2._resolve_pick(key, token)
+    assert picked == "帮我建" and is_token and session == "fixture-side"
 
     # Consumed token stays consumed after another restart.
     asyncio.run(router2._persist_pick_state())
@@ -170,6 +173,7 @@ def test_restored_pick_rejects_cross_account():
         _text, buttons = router._format_choices_for_channel(
             ChannelType.TELEGRAM, key, "选",
             [MuseChoiceGroup(options=["A"])],
+            session_id="fixture-side",
         )
         await router._persist_pick_state()
         return buttons[0][0]["callback_data"].removeprefix("pick:")
@@ -178,3 +182,17 @@ def test_restored_pick_rejects_cross_account():
     other = _persistent_router("saorui", store)
     asyncio.run(other._ensure_pick_loaded())
     assert other._resolve_pick(_inbound_key(other, "saorui"), token)[0] is None
+
+
+async def test_pick_state_errors_are_logged_without_private_data(caplog):
+    store = _FakeStore()
+    store.get_kv = AsyncMock(side_effect=OSError('private-sentinel'))
+    store.set_kv = AsyncMock(side_effect=OSError('private-sentinel'))
+    router = _persistent_router('fixture', store)
+    await router._ensure_pick_loaded()
+    await router._persist_pick_state()
+    store.get_kv = AsyncMock(return_value='private-sentinel')
+    await _persistent_router('fixture', store)._ensure_pick_loaded()
+    for label in ('load failed', 'persist failed', 'corrupt'):
+        assert f'pick state {label} account=fixture' in caplog.text
+    assert 'private-sentinel' not in caplog.text

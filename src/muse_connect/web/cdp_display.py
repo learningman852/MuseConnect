@@ -291,18 +291,22 @@ class CdpDisplay:
             },
             state.session,
         )
-        await channel.call(
-            "Page.startScreencast",
-            {
-                "format": "jpeg",
-                "quality": 72,
-                "maxWidth": SCREEN_WIDTH,
-                "maxHeight": SCREEN_HEIGHT,
-                "everyNthFrame": 1,
-            },
-            state.session,
-        )
         state.casting = True
+        try:
+            await channel.call(
+                "Page.startScreencast",
+                {
+                    "format": "jpeg",
+                    "quality": 72,
+                    "maxWidth": SCREEN_WIDTH,
+                    "maxHeight": SCREEN_HEIGHT,
+                    "everyNthFrame": 1,
+                },
+                state.session,
+            )
+        except BaseException:
+            state.casting = False
+            raise
 
     async def _stop_cast(self, channel: _Channel, state: _State) -> None:
         if not state.casting:

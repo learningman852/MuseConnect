@@ -724,44 +724,35 @@ def test_web_app_exposes_new_webhook_routes_and_dockerfile_has_optional_ffmpeg(t
     assert "MUSE_CONNECT_IMAGE:-ghcr.io/learningman852/museconnect" in compose
 
 
-def test_install_script_env_roundtrip_is_idempotent_for_special_tokens(tmp_path):
-    import os
+def test_install_script_dry_run_is_read_only_and_redacts_special_tokens(tmp_path):
     import shutil
     import subprocess
 
     bash = shutil.which("bash")
-    if bash is None or os.name == "nt":
-        pytest.skip("bash roundtrip test requires POSIX bash")
+    if bash is None:
+        pytest.skip("install.sh requires bash")
     root = Path(__file__).resolve().parents[1]
     token = "pa'$word\"tail"
     env_dir = tmp_path / "install"
     base = [
         bash,
-        str(root / "install.sh"),
+        "install.sh",
         "--dir",
-        str(env_dir),
+        env_dir.as_posix(),
         "--port",
         "9095",
         "--no-browser",
         "--yes",
         "--dry-run",
     ]
-    first = subprocess.run(
-        [*base, "--token", token],
-        cwd=root,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    assert first.returncode == 0
-    first_line = next(
-        line for line in (env_dir / ".env").read_text(encoding="utf-8").splitlines()
-        if line.startswith("ADMIN_TOKEN=")
-    )
-    second = subprocess.run(base, cwd=root, capture_output=True, text=True, check=True)
-    second_line = next(
-        line for line in (env_dir / ".env").read_text(encoding="utf-8").splitlines()
-        if line.startswith("ADMIN_TOKEN=")
-    )
-    assert first_line == second_line
-    assert f"管理员 Token:   {token}" in second.stdout
+    for args in ([*base, "--token", token], base):
+        result = subprocess.run(args, cwd=root, capture_output=True, encoding="utf-8", check=True)
+        assert "Dry-run" in result.stdout and token not in result.stdout + result.stderr
+        assert not env_dir.exists()
+    env_dir.mkdir()
+    existing = env_dir / ".env"
+    existing.write_text(f"ADMIN_TOKEN={token}\n", encoding="utf-8")
+    before = existing.read_bytes()
+    result = subprocess.run(base, cwd=root, capture_output=True, encoding="utf-8")
+    assert result.returncode != 0 and token not in result.stdout + result.stderr
+    assert list(env_dir.iterdir()) == [existing] and existing.read_bytes() == before

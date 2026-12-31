@@ -39,6 +39,7 @@ from muse_connect.proxy import (
     validate_proxy_url,
 )
 from muse_connect.store import StateStore
+from tests.async_checks import wait_until
 from tests.test_muse import Wire, chat_event
 from tests.test_router import FakeChannel, FakeMuse, inbound, isolated_settings
 
@@ -384,6 +385,9 @@ async def test_muse_reload_switches_wire_and_gates_media_on_current_policy(tmp_p
             store, ProxyUpdateRequest(enabled=True, proxy_only=True, default_proxy=new_proxy)
         )
         first.close.assert_called_once()
+        assert handshakes == [_GLOBAL, new_proxy]
+        await gateway.reload_proxy(manager.config)
+        second.close.assert_not_called()
         assert handshakes == [_GLOBAL, new_proxy]
         event = chat_event(10, resources=[{"path": "sandbox://workspace/test.png"}])
         attachments = await gateway._attachments(event, None)
@@ -818,6 +822,7 @@ def test_runtime_loads_saved_proxy_before_startup_and_hot_reloads_both_clients(
     new_telegram = "http://telegram-new:8080"
     new_default = "http://muse-new:8080"
     with TestClient(app, headers=_AUTH) as client:
+        client.portal.call(wait_until, lambda: app.state.context.watcher.last_poll_at is not None and factory.called)
         assert handshakes == [_GLOBAL] and factory.call_args.kwargs["proxy"] == _CUSTOM
         adapter = app.state.context.channels.get(ChannelType.TELEGRAM)
         old = adapter._client

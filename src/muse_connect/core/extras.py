@@ -93,17 +93,23 @@ class Notebook:
                          (item_id, kind, title, body, actor, time.time()))
             conn.execute("INSERT INTO memory_versions VALUES (?,?,?,?,?)",
                          (item_id, 1, body, actor, time.time()))
-            conn.commit(); return item_id
-        finally: conn.close()
+            conn.commit()
+            return item_id
+        finally:
+            conn.close()
     def list(self, kind: str = "", limit: int = 50) -> list[dict[str, Any]]:
         conn = self._conn()
         try:
             sql = "SELECT * FROM memory_items WHERE deleted=0"
             args: list[Any] = []
-            if kind: sql += " AND kind=?"; args.append(kind)
-            sql += " ORDER BY updated_at DESC LIMIT ?"; args.append(limit)
+            if kind:
+                sql += " AND kind=?"
+                args.append(kind)
+            sql += " ORDER BY updated_at DESC LIMIT ?"
+            args.append(limit)
             return [dict(r) for r in conn.execute(sql, args)]
-        finally: conn.close()
+        finally:
+            conn.close()
     def propose(self, item_id: str, action: str, payload: str, actor: str) -> str:
         """Edit/delete by AI: pending until user confirms."""
         pid = uuid.uuid4().hex[:12]
@@ -112,8 +118,10 @@ class Notebook:
             conn.execute("INSERT INTO pending_actions VALUES (?,?,?,?,?,?,?)",
                          (pid, item_id, action, payload, actor,
                           time.time(), time.time() + 86400))
-            conn.commit(); return pid
-        finally: conn.close()
+            conn.commit()
+            return pid
+        finally:
+            conn.close()
     def confirm(self, pending_id: str) -> bool:
         conn = self._conn()
         try:
@@ -123,7 +131,8 @@ class Notebook:
                 return False
             item = conn.execute("SELECT * FROM memory_items WHERE id=?",
                                 (row["item_id"],)).fetchone()
-            if not item: return False
+            if not item:
+                return False
             version = item["version"] + 1
             if row["action"] == "delete":
                 conn.execute("UPDATE memory_items SET deleted=1,version=?,updated_at=? WHERE id=?",
@@ -134,14 +143,17 @@ class Notebook:
             conn.execute("INSERT INTO memory_versions VALUES (?,?,?,?,?)",
                          (row["item_id"], version, row["payload"], row["actor"], time.time()))
             conn.execute("DELETE FROM pending_actions WHERE id=?", (pending_id,))
-            conn.commit(); return True
-        finally: conn.close()
+            conn.commit()
+            return True
+        finally:
+            conn.close()
     def undo(self, item_id: str) -> bool:
         conn = self._conn()
         try:
             item = conn.execute("SELECT * FROM memory_items WHERE id=?",
                                 (item_id,)).fetchone()
-            if not item: return False
+            if not item:
+                return False
             prev = conn.execute(
                 "SELECT * FROM memory_versions WHERE item_id=? AND version<? "
                 "ORDER BY version DESC LIMIT 1",
@@ -153,28 +165,34 @@ class Notebook:
             conn.execute("INSERT INTO memory_versions VALUES (?,?,?,?,?)",
                          (item_id, version, prev["body"] if prev else item["body"],
                           "undo", time.time()))
-            conn.commit(); return True
-        finally: conn.close()
+            conn.commit()
+            return True
+        finally:
+            conn.close()
     def set_role(self, account_id: str, role: str, prompt: str = "") -> None:
         conn = self._conn()
         try:
             conn.execute("INSERT OR REPLACE INTO account_roles VALUES (?,?,?)",
-                         (account_id, role, prompt)); conn.commit()
-        finally: conn.close()
+                         (account_id, role, prompt))
+            conn.commit()
+        finally:
+            conn.close()
     def context_for(self, account_id: str) -> str:
         conn = self._conn()
         try:
             role = conn.execute("SELECT * FROM account_roles WHERE account_id=?",
                                 (account_id,)).fetchone()
             parts = []
-            if role: parts.append(f"你的角色: {role['role']} {role['prompt']}")
+            if role:
+                parts.append(f"你的角色: {role['role']} {role['prompt']}")
             for kind in ("conclusion", "note", "context"):
                 for r in conn.execute(
                         "SELECT title,body FROM memory_items WHERE deleted=0 AND kind=? "
                         "ORDER BY updated_at DESC LIMIT 10", (kind,)):
                     parts.append(f"[{kind}] {r['title']}: {r['body']}")
             return "\n".join(parts)
-        finally: conn.close()
+        finally:
+            conn.close()
 
 # ---------- E: proxy quality / login health / backup / search ----------
 @dataclass
@@ -200,10 +218,12 @@ class ProxyQuality:
     def record(self, node: str, ok: bool, latency_ms: float = 0) -> ProxyStat:
         s = self.stats.setdefault(node, ProxyStat(node))
         if ok:
-            s.ok += 1; s.consecutive_fail = 0
+            s.ok += 1
+            s.consecutive_fail = 0
             s.latency_ms = latency_ms or s.latency_ms
         else:
-            s.fail += 1; s.consecutive_fail += 1
+            s.fail += 1
+            s.consecutive_fail += 1
         return s
     def pick(self, account_id: str, candidates: list[str]) -> str | None:
         current = self.sticky.get(account_id)
@@ -214,7 +234,8 @@ class ProxyQuality:
         best = max(candidates,
                    key=lambda n: self.stats.get(n, ProxyStat(n)).score,
                    default=None)
-        if best: self.sticky[account_id] = best
+        if best:
+            self.sticky[account_id] = best
         return best
     def view(self) -> list[dict[str, Any]]:
         return [{"node": s.node, "score": s.score, "ok": s.ok, "fail": s.fail,
@@ -225,10 +246,14 @@ class ProxyQuality:
 def login_health(accounts: list[dict[str, Any]]) -> list[dict[str, Any]]:
     out = []
     for a in accounts:
-        if a.get("expired"): state = "expired"
-        elif not a.get("connected"): state = "disconnected"
-        elif a.get("quota_remaining_percent") is not None and a["quota_remaining_percent"] <= 0: state = "quota_empty"
-        else: state = "healthy"
+        if a.get("expired"):
+            state = "expired"
+        elif not a.get("connected"):
+            state = "disconnected"
+        elif a.get("quota_remaining_percent") is not None and a["quota_remaining_percent"] <= 0:
+            state = "quota_empty"
+        else:
+            state = "healthy"
         out.append({"account_id": a.get("account_id"), "health": state,
                     "connected": bool(a.get("connected")),
                     "expired": bool(a.get("expired")),
@@ -266,8 +291,10 @@ class SearchIndex:
         try:
             conn.execute("DELETE FROM search_fts WHERE ref_id=?", (ref_id,))
             conn.execute("INSERT INTO search_fts VALUES (?,?,?,?)",
-                         (title, body, kind, ref_id)); conn.commit()
-        finally: conn.close()
+                         (title, body, kind, ref_id))
+            conn.commit()
+        finally:
+            conn.close()
     def search(self, query: str, limit: int = 20) -> list[dict[str, Any]]:
         conn = self._conn()
         try:
@@ -281,19 +308,23 @@ class SearchIndex:
                     "WHERE title LIKE ? OR body LIKE ? LIMIT ?",
                     (f"%{query}%", f"%{query}%", limit)).fetchall()
             return [dict(r) for r in rows]
-        finally: conn.close()
+        finally:
+            conn.close()
     def export(self, fmt: str = "md") -> str:
         conn = self._conn()
         try:
             rows = [dict(r) for r in conn.execute(
                 "SELECT title,body,kind,ref_id FROM search_fts")]
-        finally: conn.close()
+        finally:
+            conn.close()
         if fmt == "json":
             return json.dumps(rows, ensure_ascii=False, indent=2)
         if fmt == "csv":
+            def esc(value):
+                return '"' + str(value).replace('"', '""') + '"'
+
             lines = ["kind,ref_id,title,body"]
             for r in rows:
-                esc = lambda v: '"' + str(v).replace('"', '""') + '"'
                 lines.append(",".join(esc(r[k]) for k in
                                       ("kind", "ref_id", "title", "body")))
             return "\n".join(lines)

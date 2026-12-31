@@ -211,8 +211,10 @@ async def test_watcher_snapshots_side_history_and_fans_out_once_per_binding(
     assert await store.get_kv(SIDE_CURSOR) == str(new.seq)
     assert await store.is_event_handled(f"session:{MOCK_SIDE}:seq:{new.seq}")
     assert (await watcher.poll_now())["forwarded"] == 0
-    assert deliver.await_count == 2
-    deliver.assert_has_awaits([call(first, new), call(second, new)], any_order=True)
+    deliver.assert_awaited_once()
+    bindings, message = deliver.await_args.args
+    assert message == new and len(bindings) == 2
+    assert sorted(bindings, key=lambda binding: binding.chat_id) == [first, second]
     watcher.on_proactive_message.assert_not_awaited()
 
 
@@ -238,14 +240,16 @@ async def test_deleted_side_chat_leaves_other_chats_and_approvals_running(
     assert report["ok"] and report["watched_sessions"] == 3 and report["forwarded"] == 2
     assert "skipped side chat 'deleted' (MuseGatewayError)" in caplog.text
     watcher.on_proactive_message.assert_awaited_once_with(main)
-    deliver.assert_awaited_once_with(healthy, side)
+    deliver.assert_awaited_once_with([healthy], side)
     watcher.on_approval.assert_awaited_once_with(approval)
 
 
-async def test_disabled_push_consumes_events_in_both_chats_without_replay(mock_muse, store):
+async def test_disabled_push_polls_only_approvals_and_resumes_without_replay(mock_muse, store, monkeypatch):
     binding = await bind(store, MOCK_SIDE, "100")
     deliver = AsyncMock()
-    enabled = False
+    enabled = True
+    clock = 100.0
+    monkeypatch.setattr("muse_connect.muse.watcher.monotonic", lambda: clock)
     watcher = make_watcher(
         mock_muse,
         store,
@@ -254,25 +258,32 @@ async def test_disabled_push_consumes_events_in_both_chats_without_replay(mock_m
         is_push_enabled=lambda: enabled,
     )
     await watcher.poll_once()
+    enabled = False
+    polls = AsyncMock(wraps=mock_muse.poll_session_events)
+    monkeypatch.setattr(mock_muse, "poll_session_events", polls)
+    await watcher.poll_once()
     suppressed_main = mock_muse.inject_proactive_message("Muted main update")
     suppressed_side = mock_muse.inject_proactive_message("Muted side update", session_id=MOCK_SIDE)
     approval = mock_muse.enqueue_approval("确认", "推送关闭时仍有审批")
 
     assert (await watcher.poll_now())["forwarded"] == 0
-    assert await store.get_kv(MAIN_CURSOR) == str(suppressed_main.seq)
-    assert await store.get_kv(SIDE_CURSOR) == str(suppressed_side.seq)
-    assert await store.is_event_handled(f"main:seq:{suppressed_main.seq}")
-    assert await store.is_event_handled(f"session:{MOCK_SIDE}:seq:{suppressed_side.seq}")
+    watcher.on_approval.assert_not_awaited()
+    clock += 31
+    await watcher.poll_once()
+    polls.assert_not_awaited()
     watcher.on_proactive_message.assert_not_awaited()
     deliver.assert_not_awaited()
     watcher.on_approval.assert_awaited_once_with(approval)
 
     enabled = True
+    assert (await watcher.poll_now())["forwarded"] == 0
+    assert await store.get_kv(MAIN_CURSOR) == str(suppressed_main.seq)
+    assert await store.get_kv(SIDE_CURSOR) == str(suppressed_side.seq)
     main = mock_muse.inject_proactive_message("New main update")
     side = mock_muse.inject_proactive_message("New side update", session_id=MOCK_SIDE)
     assert (await watcher.poll_now())["forwarded"] == 2
     watcher.on_proactive_message.assert_awaited_once_with(main)
-    deliver.assert_awaited_once_with(binding, side)
+    deliver.assert_awaited_once_with([binding], side)
 
 
 @pytest.mark.parametrize(

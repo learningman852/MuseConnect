@@ -16,6 +16,7 @@ from muse_connect.muse.approvals import ApprovalReadError
 from muse_connect.muse.base import MuseAuthError
 from muse_connect.muse.quota import QuotaError
 from muse_connect.web.diagnostics import support_report
+from tests.async_checks import wait_until
 from tests.test_accounts import HEADERS, login, select
 from tests.test_muse import Wire, chat_event
 from tests.test_muse import settings as settings
@@ -63,6 +64,7 @@ def test_approval_outage_does_not_break_chat_or_prompt_under_yolo(settings, wire
     app = build_runtime(settings)
     ctx = app.state.context
     with TestClient(app, headers=HEADERS) as client:
+        client.portal.call(wait_until, lambda: ctx.watcher.last_poll_at is not None)
         assert reads == 1
         status = client.get("/api/status").json()
         assert status["gateway"]["authenticated"] and status["gateway"]["last_error"] is None

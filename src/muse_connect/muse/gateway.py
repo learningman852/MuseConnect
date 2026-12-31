@@ -893,7 +893,8 @@ class MuseGateway(MuseClient):
                 or self.settings.cookies_file.is_file()
                 or self.settings.muse_cookie.strip()
             ):
-                self._close_sync()
+                if _config is None:
+                    self._close_sync()
                 with suppress(MuseError):
                     self._ensure_gateway()
 

@@ -82,9 +82,9 @@ def test_claim_lease_and_blocked_requeue(tmp_path):
 
 
 def test_attachment_persistence(tmp_path):
+    from muse_connect.channels.base import ChannelRegistry
     from muse_connect.config import Settings
     from muse_connect.core.router import MessageRouter
-    from muse_connect.channels.base import ChannelRegistry
     from muse_connect.models import Attachment, AttachmentKind
 
     async def run():

@@ -6,10 +6,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from muse_connect.channels.base import channel_account_context
-from muse_connect.channels.telegram import MultiTelegramAdapter, TelegramAdapter
+from muse_connect.channels.telegram import MultiTelegramAdapter
 from muse_connect.config import Settings
 from muse_connect.core.push import normalize_push_route
-from muse_connect.models import ChannelType, ChatScope, InboundMessage, OutboundMessage
+from muse_connect.models import ChannelType, InboundMessage, OutboundMessage
 
 
 def make_settings(**kw):

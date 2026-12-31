@@ -1,13 +1,22 @@
-import asyncio, sys
+import sys
 from pathlib import Path
+
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
+from cryptography.fernet import Fernet
+
 import muse_connect.core.extras as extras
 from muse_connect.core.extras import (
-    Notebook, ProxyQuality, SearchIndex,
-    best_account, decrypt_backup, encrypted_backup,
-    login_health, parse_account_configs, quota_ranking,
+    Notebook,
+    ProxyQuality,
+    SearchIndex,
+    best_account,
+    decrypt_backup,
+    encrypted_backup,
+    login_health,
+    parse_account_configs,
+    quota_ranking,
 )
-from cryptography.fernet import Fernet
+
 
 def test_bot_config_parse():
     cfg = parse_account_configs('{"a":{"telegram_parse_mode":"Markdown","evil":1}}')
@@ -19,8 +28,7 @@ def test_task_orchestration_retired():
     assert not hasattr(extras, "Orchestrator")
     assert not hasattr(extras, "TaskStore")
     assert not hasattr(extras, "format_run")
-    from muse_connect.core.router import (
-        _ADMIN_COMMANDS, _KNOWN_COMMANDS, _RETIRED_COMMANDS)
+    from muse_connect.core.router import _ADMIN_COMMANDS, _KNOWN_COMMANDS, _RETIRED_COMMANDS
     assert _RETIRED_COMMANDS == {"/all", "/lead"}
     assert not (_RETIRED_COMMANDS & _ADMIN_COMMANDS)
     assert _RETIRED_COMMANDS <= _KNOWN_COMMANDS
@@ -41,7 +49,8 @@ def test_notebook_confirm_undo(tmp_path):
 
 def test_proxy_quota_health(tmp_path):
     pq = ProxyQuality()
-    pq.record("n1", True, 1000); pq.record("n2", False)
+    pq.record("n1", True, 1000)
+    pq.record("n2", False)
     assert pq.pick("a", ["n1", "n2"]) == "n1"
     assert pq.pick("a", ["n1", "n2"]) == "n1"  # sticky
     rows = [{"account_id":"a","connected":True,"quota_remaining_percent":10},
@@ -52,9 +61,11 @@ def test_proxy_quota_health(tmp_path):
     assert login_health(rows)[0]["health"] == "healthy"
 
 def test_backup_search(tmp_path):
-    db = tmp_path/"x.db"; db.write_bytes(b"hello-db")
+    db = tmp_path/"x.db"
+    db.write_bytes(b"hello-db")
     key = Fernet.generate_key()
     info = encrypted_backup(db, tmp_path/"b.bin", key)
+    assert info["bytes"] == (tmp_path / "b.bin").stat().st_size
     assert decrypt_backup(tmp_path/"b.bin", key) == b"hello-db"
     si = SearchIndex(tmp_path/"s.db")
     si.index("标题", "油亮丝袜内容", "note", "1")

@@ -23,6 +23,7 @@ from muse_connect.models import IM_CHANNELS, ChannelType, GatewayStatus, utc_now
 from muse_connect.proxy import ProxyConfig, ProxyManager, ProxyUpdateRequest
 from muse_connect.store import StateStore
 from muse_connect.web.app import AppContext, create_app
+from tests.async_checks import wait_until
 from tests.test_router import FakeChannel, FakeMuse, isolated_settings
 from tests.test_web import make_context
 
@@ -821,10 +822,11 @@ async def test_persisted_settings_take_effect_before_startup(tmp_path, monkeypat
             return await super().connect()
 
     stub_adapter(monkeypatch, ChannelType.DISCORD)
-    monkeypatch.setattr(main, "_build_gateway", lambda settings, *, proxy_manager: StartupGateway())
+    monkeypatch.setattr(main, "_build_gateway", lambda settings, *, proxy_manager, account_proxy: StartupGateway())
     app = main.build_runtime(settings)
     context = app.state.context
     async with app.router.lifespan_context(app):
+        await wait_until(lambda: getattr(context.channels.get(ChannelType.DISCORD), 'starts', 0))
         discord = context.channels.get(ChannelType.DISCORD)
         assert isinstance(discord, RecordingAdapter) and discord.starts == 1
         assert context.watcher.poll_interval == 6.5

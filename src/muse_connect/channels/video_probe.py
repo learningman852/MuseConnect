@@ -222,7 +222,7 @@ def _display_size(track: dict) -> tuple[int, int] | None:
         if near(a, 0) and near(d, 0) and abs(abs(b) - 1) < 0.01 and abs(abs(c) - 1) < 0.01:
             width, height = height, width  # 90/270 degree rotation
         elif not (
-            (abs(abs(a) - 1) < 0.01 and abs(abs(d) - 1) < 0.01 and near(b, 0) and near(c, 0))
+            abs(abs(a) - 1) < 0.01 and abs(abs(d) - 1) < 0.01 and near(b, 0) and near(c, 0)
         ):
             return None  # Arbitrary transform: do not guess dimensions.
     return width, height

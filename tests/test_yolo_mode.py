@@ -28,6 +28,7 @@ from muse_connect.muse.base import MuseGatewayError
 from muse_connect.muse.mock import MockMuseGateway
 from muse_connect.muse.watcher import MuseWatcher
 from muse_connect.store import StateStore
+from tests.async_checks import wait_for_outbox
 
 
 class _FakeAdapter(ChannelAdapter):
@@ -363,11 +364,13 @@ async def test_default_push_targets_deliver_delayed_dingtalk_followup_and_file(
             ],
         )
         await router.handle_proactive_message(delayed)
+        await wait_for_outbox(router, 1)
         assert len(dingtalk.sent) == 1
         assert dingtalk.sent[0].chat_id == "dt-admin"
         assert "测试 Excel" in dingtalk.sent[0].text
         assert len(dingtalk.sent[0].attachments) == 1
         assert dingtalk.sent[0].attachments[0].filename == "test-excel.xlsx"
     finally:
+        await router.stop_outbox_worker()
         await muse.close()
         await store.close()

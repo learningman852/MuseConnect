@@ -14,7 +14,8 @@ from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
 from secrets import token_hex
-from time import monotonic, time as _epoch
+from time import monotonic
+from time import time as _epoch
 from typing import TYPE_CHECKING, Any
 from weakref import WeakValueDictionary
 
@@ -31,13 +32,13 @@ from muse_connect.core.formatter import (
     split_telegram_markdown,
     telegram_approval_text,
 )
-from muse_connect.core.push_errors import classify_push_error
 from muse_connect.core.push import (
     PushConfigManager,
     make_route_id,
     normalize_push_route,
     parse_thread_id_from_conversation_key,
 )
+from muse_connect.core.push_errors import classify_push_error
 from muse_connect.media.tts import TTSAuthError, TTSError
 from muse_connect.models import (
     IM_CHANNELS,
@@ -941,6 +942,7 @@ class MessageRouter:
                     SearchIndex(db).export(fmt)[:3500] or "暂无可导出内容。")
             if command == "/backup":
                 from cryptography.fernet import Fernet
+
                 from muse_connect.core.extras import encrypted_backup
                 key_path = db.parent / "backup.key"
                 if not key_path.exists():
@@ -1859,14 +1861,14 @@ class MessageRouter:
             try:
                 raw = await self.store.get_kv(self._PICK_STATE_KEY)
             except Exception:
-                logger.warning("pick state load failed account=%s", self.account_id)
+                _LOG.warning("pick state load failed account=%s", self.account_id)
                 return
             if not raw:
                 return
             try:
                 data = json.loads(raw)
             except ValueError:
-                logger.warning("pick state corrupt account=%s", self.account_id)
+                _LOG.warning("pick state corrupt account=%s", self.account_id)
                 return
             cutoff = _epoch() - self._PICK_TTL_SECONDS
             for token, entry in (data.get("tokens") or {}).items():
@@ -1914,7 +1916,7 @@ class MessageRouter:
                     self._PICK_STATE_KEY, json.dumps(payload, ensure_ascii=False)
                 )
             except Exception:
-                logger.warning("pick state persist failed account=%s", self.account_id)
+                _LOG.warning("pick state persist failed account=%s", self.account_id)
 
     @staticmethod
     def _pick_alias_key(message: InboundMessage) -> str | None:
@@ -2509,7 +2511,7 @@ class MessageRouter:
             *(deliver(target) for target in eligible), return_exceptions=True
         )
         deliveries: list[PushDeliveryItem] = []
-        for target, outcome in zip(eligible, raw_results):
+        for target, outcome in zip(eligible, raw_results, strict=True):
             if isinstance(outcome, BaseException):
                 if isinstance(outcome, asyncio.CancelledError):
                     raise outcome
@@ -2951,7 +2953,7 @@ class MessageRouter:
             conv = pick.get("conversation_key") or ""
             await self._ensure_pick_loaded()
             self._chat_choices.setdefault(conv, (None, list(pick["options"])))
-            for tok, option in zip(pick["tokens"], pick["options"]):
+            for tok, option in zip(pick["tokens"], pick["options"], strict=False):
                 if tok not in self._pick_tokens:
                     self._pick_tokens[tok] = (
                         conv, "outbox", option, pick.get("base_text") or text, None)
